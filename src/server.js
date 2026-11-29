@@ -17,12 +17,18 @@ const USERNAME_RE = /^[a-zA-Z0-9._-]{3,40}$/;
 function createApp() {
   const db = dbm.get();
   const app = express();
+  // async হ্যান্ডলারের এরর যেন এরর পেজে যায় (Express 4 নিজে থেকে ধরে না)
+  for (const m of ['use', 'get', 'post', 'patch']) {
+    const orig = app[m].bind(app);
+    app[m] = (...args) =>
+      orig(...args.map((h) => (typeof h === 'function' && h.length < 4 && !h.handle ? (req, res, next) => Promise.resolve(h(req, res, next)).catch(next) : h)));
+  }
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.urlencoded({ extended: false, limit: '200kb' }));
   app.use('/api', express.json({ limit: '50kb' }));
   app.use('/static', express.static(path.join(__dirname, '..', 'public'), { maxAge: '1h', index: false }));
-  app.use((req, res, next) => {
+  app.use(async (req, res, next) => {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
@@ -30,7 +36,7 @@ function createApp() {
   });
   app.use(
     session({
-      store: new auth.SqliteStore(),
+      store: new auth.DbStore(),
       name: 'crm.sid',
       secret: process.env.SESSION_SECRET || secret.derived('session') || crypto.randomBytes(32).toString('hex'),
       resave: false,
@@ -41,7 +47,7 @@ function createApp() {
   );
 
   // অন্য সাইট থেকে ফর্ম জমা ঠেকানো
-  app.use((req, res, next) => {
+  app.use(async (req, res, next) => {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.headers.origin) {
       try {
         if (new URL(req.headers.origin).host !== req.headers.host) return res.status(403).send('Forbidden');
@@ -52,16 +58,17 @@ function createApp() {
     next();
   });
 
-  app.get('/healthz', (req, res) => res.json({ ok: true }));
+  app.get('/healthz', async (req, res) => res.json({ ok: !!(await db.one('SELECT 1 AS ok')) }));
 
   // ---------- লগইন করা ইউজার ----------
   function decorate(u) {
     const r = ROLE[u.role] || { label: u.role, panel: 'agent' };
     return { ...u, roleLabel: r.label, panel: r.panel, panelLabel: r.panel === 'central' ? 'মাদার প্যানেল' : 'এজেন্ট প্যানেল' };
   }
-  app.use((req, res, next) => {
+  app.use(async (req, res, next) => {
     if (!req.session.uid) return next();
-    const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.session.uid);
+    await dbm.refreshCache();
+    const u = (await db.one('SELECT * FROM users WHERE id = ?', req.session.uid));
     if (!u || !u.active || u.session_version !== req.session.sv) {
       return req.session.regenerate(() => {
         req.session.flash = { type: 'err', text: 'আপনার সেশন শেষ হয়েছে, আবার লগইন করুন' };
@@ -134,9 +141,9 @@ function createApp() {
     attempts.set(key, a);
   }
 
-  app.get('/login', (req, res) => {
+  app.get('/login', async (req, res) => {
     if (req.user) return res.redirect('/');
-    const noUsers = db.prepare('SELECT COUNT(*) c FROM users').get().c === 0;
+    const noUsers = (await db.one('SELECT COUNT(*) c FROM users')).c === 0;
     const note = noUsers
       ? `<div class="warn">এখনো কোনো ইউজার নেই। সার্ভারের .env ফাইলে INITIAL_ADMIN_USER আর INITIAL_ADMIN_PASSWORD দিয়ে প্যানেল আবার চালু করুন।</div>`
       : '';
@@ -145,7 +152,7 @@ function createApp() {
 <label class="f"><span>পাসওয়ার্ড</span><input type="password" name="password" autocomplete="current-password" required></label><button class="btn">লগইন ${icon('arrow')}</button></form></div>`);
   });
 
-  app.post('/login', (req, res) => {
+  app.post('/login', async (req, res) => {
     const username = String(req.body.username || '').trim();
     const ipKey = `ip:${req.ip}`;
     const userKey = `u:${username.toLowerCase()}`;
@@ -153,28 +160,29 @@ function createApp() {
       flash(req, 'err', 'অনেকবার ভুল হয়েছে, ১৫ মিনিট পরে চেষ্টা করুন');
       return res.redirect('/login');
     }
-    const u = username ? db.prepare('SELECT * FROM users WHERE username = ?').get(username) : null;
+    const u = username ? (await db.one('SELECT * FROM users WHERE lower(username) = lower(?)', username)) : null;
     const ok = auth.verifyPassword(req.body.password || '', u ? u.password_hash : auth.DUMMY_HASH) && u;
     if (!ok || !u.active) {
       fail(ipKey, 50);
       fail(userKey, 5);
-      if (u) dbm.audit(u, 'লগইন ব্যর্থ', u.active ? 'ভুল পাসওয়ার্ড' : 'বন্ধ অ্যাকাউন্ট', req.ip);
+      if (u) await dbm.audit(u, 'লগইন ব্যর্থ', u.active ? 'ভুল পাসওয়ার্ড' : 'বন্ধ অ্যাকাউন্ট', req.ip);
       flash(req, 'err', u && ok && !u.active ? 'এই অ্যাকাউন্ট বন্ধ করা আছে' : 'ইউজারনেম বা পাসওয়ার্ড ভুল');
       return res.redirect('/login');
     }
     attempts.delete(ipKey);
     attempts.delete(userKey);
-    req.session.regenerate(() => {
+    await new Promise((done, bad) => req.session.regenerate((e) => (e ? bad(e) : done())));
+    {
       req.session.uid = u.id;
       req.session.sv = u.session_version;
-      db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(time.now(), u.id);
-      dbm.audit(u, 'লগইন', null, req.ip);
+      await db.run('UPDATE users SET last_login_at = ? WHERE id = ?', time.now(), u.id);
+      await dbm.audit(u, 'লগইন', null, req.ip);
       res.redirect('/');
-    });
+    }
   });
 
-  app.post('/logout', (req, res) => {
-    if (req.user) audit(req, 'লগআউট');
+  app.post('/logout', async (req, res) => {
+    if (req.user) await audit(req, 'লগআউট');
     req.session.destroy(() => res.redirect('/login'));
   });
 
@@ -190,7 +198,7 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
 <button class="btn">${icon('check')}সেভ করুন</button></form></div>`;
 
   app.get('/password', (req, res) => render(req, res, 'পাসওয়ার্ড', passwordForm(!!req.user.must_change_password)));
-  app.post('/password', (req, res) => {
+  app.post('/password', async (req, res) => {
     const u = req.user;
     const back = u.must_change_password ? '/password' : '/profile';
     if (!auth.verifyPassword(req.body.current || '', u.password_hash)) {
@@ -211,9 +219,9 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
       return res.redirect(back);
     }
     const sv = u.session_version + 1;
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, session_version = ? WHERE id = ?').run(auth.hashPassword(req.body.next), sv, u.id);
+    await db.run('UPDATE users SET password_hash = ?, must_change_password = 0, session_version = ? WHERE id = ?', auth.hashPassword(req.body.next), sv, u.id);
     req.session.sv = sv; // অন্য ডিভাইসের সেশন বাতিল, এটা চালু থাকবে
-    audit(req, 'নিজের পাসওয়ার্ড বদল');
+    await audit(req, 'নিজের পাসওয়ার্ড বদল');
     flash(req, 'ok', 'পাসওয়ার্ড বদলানো হয়েছে');
     res.redirect('/');
   });
@@ -221,16 +229,16 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
   app.use((req, res, next) => (req.user.must_change_password ? res.redirect('/password') : next()));
 
   // ---------- সাহায্যকারী ----------
-  const teamsList = () => db.prepare('SELECT * FROM teams ORDER BY name').all();
-  const teamName = (id) => (id ? (db.prepare('SELECT name FROM teams WHERE id = ?').get(id) || {}).name || '' : '');
+  const teamsList = () => dbm.teams();
+  const teamName = (id) => (id ? (dbm.teams().find((t) => t.id === Number(id)) || {}).name || '' : '');
   const activePill = (u) => (u.active ? '<span class="pill green">চালু</span>' : '<span class="pill gray">বন্ধ</span>');
-  const getUser = (id) => db.prepare('SELECT * FROM users WHERE id = ?').get(Number(id));
+  const getUser = async (id) => (await db.one('SELECT * FROM users WHERE id = ?', Number(id)));
   const randomPassword = () => {
     const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     return Array.from(crypto.randomBytes(10), (b) => chars[b % chars.length]).join('');
   };
-  const teamMembers = (teamId) =>
-    db.prepare('SELECT * FROM users WHERE team_id = ? ORDER BY CASE role WHEN \'team_leader\' THEN 0 ELSE 1 END, name').all(teamId);
+  const teamMembers = async (teamId) =>
+    await db.all('SELECT * FROM users WHERE team_id = ? ORDER BY CASE role WHEN \'team_leader\' THEN 0 ELSE 1 END, name', teamId);
 
   function userTable(rows, req, { showTeam = true } = {}) {
     if (!rows.length) return '<div class="empty">কেউ নেই</div>';
@@ -247,7 +255,7 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
   }
 
   // ---------- ড্যাশবোর্ড ----------
-  app.get('/', (req, res) => {
+  app.get('/', async (req, res) => {
     const u = req.user;
     const hello = `<h1>স্বাগতম, ${esc(u.name)}</h1><p class="sub">${esc(u.roleLabel)} · ${esc(u.panelLabel)}${u.team_id ? ` · টিম: ${esc(teamName(u.team_id))}` : ''}</p>`;
     let body;
@@ -255,19 +263,19 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
       const comingNote = `<div class="status-line">${icon('clock')}<div>কল আর মিসড কলের সংখ্যা পরের ধাপে (mConnex যুক্ত হলে) এখানে দেখা যাবে।</div></div>`;
       let team = '';
       if (u.role === 'team_leader' && u.team_id && can(req, 'team.view')) {
-        const members = teamMembers(u.team_id).filter((m) => m.id !== u.id);
+        const members = (await teamMembers(u.team_id)).filter((m) => m.id !== u.id);
         team = `<div class="card flush"><div class="card-head"><h2>${icon('team')}আমার টিম (${bn(members.length)} জন)</h2><a class="link-more" href="/team">সব দেখুন ${icon('arrow')}</a></div>${userTable(members, req, { showTeam: false })}</div>`;
       }
       body = `${hello}<div class="grid stats">${stat('phone', bn(0), 'আজ আমার কল')}${stat('phoneMissed', bn(0), 'আমাকে দেওয়া মিসড কল', 'amber')}${stat('check', bn(0), 'আজ কথা হয়েছে', 'green')}${stat('clock', bn(0), 'আজকের ফলো-আপ', 'blue')}</div>${comingNote}${team}`;
     } else {
-      const count = (sql, ...p) => db.prepare(sql).get(...p).c;
-      const agents = count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1");
-      const leaders = count("SELECT COUNT(*) c FROM users WHERE role = 'team_leader' AND active = 1");
-      const teams = count('SELECT COUNT(*) c FROM teams');
-      const staff = count("SELECT COUNT(*) c FROM users WHERE role NOT IN ('agent','team_leader') AND active = 1");
-      const noTeam = count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1 AND team_id IS NULL");
+      const count = async (sql, ...p) => (await db.one(sql, ...p)).c;
+      const agents = await count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1");
+      const leaders = await count("SELECT COUNT(*) c FROM users WHERE role = 'team_leader' AND active = 1");
+      const teams = await count('SELECT COUNT(*) c FROM teams');
+      const staff = await count("SELECT COUNT(*) c FROM users WHERE role NOT IN ('agent','team_leader') AND active = 1");
+      const noTeam = await count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1 AND team_id IS NULL");
       const today = time.now().slice(0, 10);
-      const loggedToday = count('SELECT COUNT(*) c FROM users WHERE active = 1 AND last_login_at >= ?', `${today} 00:00:00`);
+      const loggedToday = await count('SELECT COUNT(*) c FROM users WHERE active = 1 AND last_login_at >= ?', `${today} 00:00:00`);
       const warn = noTeam ? `<div class="warn">${bn(noTeam)} জন এজেন্ট কোনো টিমে নেই। <a href="/users?team=none">দেখুন</a></div>` : '';
       const roadmap = [
         ['phoneMissed', 'ধাপ ২: কল ও কাস্টমার', 'mConnex থেকে কল, কাস্টমার প্রোফাইল, মিসড কল এজেন্টদের ভাগ করা, নোট ও ফলো-আপ'],
@@ -279,7 +287,7 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
         .join('');
       let recent = '';
       if (can(req, 'audit.view')) {
-        const rows = db.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 8').all();
+        const rows = (await db.all('SELECT * FROM audit_log ORDER BY id DESC LIMIT 8'));
         recent = `<div class="card flush"><div class="card-head"><h2>${icon('activity')}সাম্প্রতিক কাজ</h2><a class="link-more" href="/audit">সব দেখুন ${icon('arrow')}</a></div>${auditTable(rows)}</div>`;
       }
       const actions = auth.assignableRoles(u).length ? `<a class="btn" href="/users/new">${icon('userPlus')}নতুন ইউজার</a>` : '';
@@ -291,7 +299,7 @@ ${recent}<h2 style="margin-top:8px">${icon('clock')}পরের ধাপে �
   });
 
   // ---------- প্রোফাইল ----------
-  app.get('/profile', (req, res) => {
+  app.get('/profile', async (req, res) => {
     const u = req.user;
     const perms = PERMISSIONS.filter((p) => auth.can(u, p.key));
     const list = perms.length ? `<ul style="margin:0;padding-left:20px">${perms.map((p) => `<li>${esc(p.label)}</li>`).join('')}</ul>` : '<p class="muted">কোনো বিশেষ অনুমতি নেই</p>';
@@ -302,14 +310,14 @@ ${passwordForm(false)}</div><div class="card"><h2>${icon('shield')}আমি য
   });
 
   // ---------- আমার টিম (টিম লিডার) ----------
-  app.get('/team', need('team.view'), (req, res) => {
+  app.get('/team', need('team.view'), async (req, res) => {
     if (!req.user.team_id) return res.redirect('/');
-    const members = teamMembers(req.user.team_id);
+    const members = await teamMembers(req.user.team_id);
     render(req, res, 'আমার টিম', `${pageHead(`আমার টিম: ${teamName(req.user.team_id)}`, `${bn(members.length)} জন সদস্য`)}<div class="card flush">${userTable(members, req, { showTeam: false })}</div>`, { active: 'team' });
   });
 
   // ---------- ইউজার ও এজেন্ট ----------
-  app.get('/users', need('users.view'), (req, res) => {
+  app.get('/users', need('users.view'), async (req, res) => {
     const where = [];
     const params = [];
     const { role = '', team = '', status = 'active', q = '' } = req.query;
@@ -326,12 +334,12 @@ ${passwordForm(false)}</div><div class="card"><h2>${icon('shield')}আমি য
     if (status === 'active') where.push('active = 1');
     else if (status === 'inactive') where.push('active = 0');
     if (String(q).trim()) {
-      where.push('(name LIKE ? OR username LIKE ? OR phone LIKE ? OR sip_extension LIKE ?)');
+      where.push('(name ILIKE ? OR username ILIKE ? OR phone ILIKE ? OR sip_extension ILIKE ?)');
       const like = `%${String(q).trim()}%`;
       params.push(like, like, like, like);
     }
     const sql = `SELECT * FROM users ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY active DESC, CASE role ${ROLES.map((r, i) => `WHEN '${r.key}' THEN ${i}`).join(' ')} END, name`;
-    const rows = db.prepare(sql).all(...params);
+    const rows = (await db.all(sql, ...params));
     const roleOpts = [['', 'সব রোল'], ['agents', 'সব এজেন্ট ও টিম লিডার'], ['central', 'মাদার প্যানেলের সবাই'], ...ROLES.map((r) => [r.key, r.label])];
     const teamOpts = [['', 'সব টিম'], ['none', 'টিম নেই'], ...teamsList().map((t) => [t.id, t.name])];
     const statusOpts = [['active', 'শুধু চালু'], ['inactive', 'শুধু বন্ধ'], ['all', 'সবাই']];
@@ -367,7 +375,7 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
   }
 
   // ফর্ম থেকে আসা তথ্য যাচাই; ভুল থাকলে লেখা ফেরত দেয়
-  function readUserForm(req, target) {
+  async function readUserForm(req, target) {
     const name = String(req.body.name || '').trim().slice(0, 80);
     const role = String(req.body.role || '');
     const phone = String(req.body.phone || '').trim().slice(0, 20);
@@ -382,9 +390,9 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     if (self && role !== target.role) return { error: 'নিজের রোল নিজে বদলানো যায় না' };
     if (!self && !auth.assignableRoles(req.user).includes(role)) return { error: 'এই রোল দেওয়ার অনুমতি আপনার নেই' };
     if (!AGENT_ROLES.includes(role)) teamId = null;
-    if (teamId && !db.prepare('SELECT 1 FROM teams WHERE id = ?').get(teamId)) return { error: 'টিম পাওয়া যায়নি' };
+    if (teamId && !(await db.one('SELECT 1 FROM teams WHERE id = ?', teamId))) return { error: 'টিম পাওয়া যায়নি' };
     if (ext) {
-      const clash = db.prepare('SELECT name FROM users WHERE sip_extension = ? AND id != ?').get(ext, target ? target.id : 0);
+      const clash = (await db.one('SELECT name FROM users WHERE sip_extension = ? AND id != ?', ext, target ? target.id : 0));
       if (clash) return { error: `এই SIP নাম্বার আগে থেকেই ${clash.name} এর` };
     }
     if (sipPassword && !secret.available()) return { error: 'SIP পাসওয়ার্ড রাখা যায়নি — সার্ভারের data ফোল্ডারে লেখার অনুমতি দেখুন' };
@@ -392,18 +400,18 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     return { name, role, phone, ext, teamId, authId, sipPassword, sipClear };
   }
 
-  app.get('/users/new', (req, res) => {
+  app.get('/users/new', async (req, res) => {
     if (!auth.assignableRoles(req.user).length) return forbidden(req, res);
     render(req, res, 'নতুন ইউজার', `<a href="/users" class="crumb">${icon('back')}ইউজার ও এজেন্ট</a>${pageHead('নতুন ইউজার')}
 <form method="post" action="/users" class="card">${userForm(req, null, true)}<button class="btn">${icon('userPlus')}ইউজার তৈরি করুন</button></form>`, { active: 'users' });
   });
 
-  app.post('/users', (req, res) => {
+  app.post('/users', async (req, res) => {
     if (!auth.assignableRoles(req.user).length) return forbidden(req, res);
-    const f = readUserForm(req, null);
+    const f = await readUserForm(req, null);
     const username = String(req.body.username || '').trim();
     if (!f.error && !USERNAME_RE.test(username)) f.error = 'ইউজারনেম ঠিক নেই (ইংরেজি অক্ষর, সংখ্যা, . _ -, ৩ থেকে ৪০ অক্ষর)';
-    if (!f.error && db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) f.error = 'এই ইউজারনেম আগে থেকেই আছে';
+    if (!f.error && (await db.one('SELECT 1 FROM users WHERE lower(username) = lower(?)', username))) f.error = 'এই ইউজারনেম আগে থেকেই আছে';
     let password = String(req.body.password || '');
     const generated = !password;
     if (generated) password = randomPassword();
@@ -412,26 +420,22 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
       flash(req, 'err', f.error);
       return res.redirect('/users/new');
     }
-    const info = db
-      .prepare(
-        `INSERT INTO users (username, name, password_hash, role, team_id, phone, sip_extension, sip_auth_id, sip_password_enc, must_change_password, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-      )
-      .run(username, f.name, auth.hashPassword(password), f.role, f.teamId, f.phone, f.ext, f.authId, f.sipPassword ? secret.encrypt(f.sipPassword) : '', req.user.id, time.now());
-    audit(req, 'ইউজার তৈরি', `${f.name} (${username}) — ${roleLabel(f.role)}`);
+    const newId = (await db.insert(`INSERT INTO users (username, name, password_hash, role, team_id, phone, sip_extension, sip_auth_id, sip_password_enc, must_change_password, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`, username, f.name, auth.hashPassword(password), f.role, f.teamId, f.phone, f.ext, f.authId, f.sipPassword ? secret.encrypt(f.sipPassword) : '', req.user.id, time.now()));
+    await audit(req, 'ইউজার তৈরি', `${f.name} (${username}) — ${roleLabel(f.role)}`);
     flash(req, 'ok', `${f.name} এর অ্যাকাউন্ট তৈরি হয়েছে। ইউজারনেম: ${username}${generated ? `, অস্থায়ী পাসওয়ার্ড: ${password} (এখনই লিখে রাখুন, আর দেখা যাবে না)` : ''}`);
-    res.redirect(`/users/${info.lastInsertRowid}`);
+    res.redirect(`/users/${newId}`);
   });
 
-  function loadTarget(req, res, next) {
-    const t = getUser(req.params.id);
+  async function loadTarget(req, res, next) {
+    const t = await getUser(req.params.id);
     if (!t) return res.redirect('/users');
     req.target = t;
     next();
   }
   const manageTarget = (req, res, next) => (auth.canManageUser(req.user, req.target) ? next() : forbidden(req, res));
 
-  app.get('/users/:id', loadTarget, (req, res) => {
+  app.get('/users/:id', loadTarget, async (req, res) => {
     const t = req.target;
     const actor = req.user;
     const sameTeam = actor.team_id && t.team_id === actor.team_id && can(req, 'team.view');
@@ -453,10 +457,10 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     render(req, res, t.name, `${head}${info}${account}${permissionCard(req, t)}`, { active: 'users' });
   });
 
-  app.post('/users/:id', loadTarget, manageTarget, (req, res) => {
+  app.post('/users/:id', loadTarget, manageTarget, async (req, res) => {
     const t = req.target;
-    const f = readUserForm(req, t);
-    if (!f.error && t.role === 'super_admin' && f.role !== 'super_admin' && t.active && auth.activeSuperAdmins() <= 1) {
+    const f = await readUserForm(req, t);
+    if (!f.error && t.role === 'super_admin' && f.role !== 'super_admin' && t.active && (await auth.activeSuperAdmins()) <= 1) {
       f.error = 'শেষ সুপার অ্যাডমিনের রোল বদলানো যায় না';
     }
     if (f.error) {
@@ -464,14 +468,12 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
       return res.redirect(`/users/${t.id}`);
     }
     const roleChanged = f.role !== t.role;
-    db.prepare('UPDATE users SET name = ?, role = ?, team_id = ?, phone = ?, sip_extension = ?, sip_auth_id = ?, session_version = session_version + ? WHERE id = ?').run(
-      f.name, f.role, f.teamId, f.phone, f.ext, f.authId, roleChanged ? 1 : 0, t.id
-    );
-    if (f.sipPassword) db.prepare('UPDATE users SET sip_password_enc = ? WHERE id = ?').run(secret.encrypt(f.sipPassword), t.id);
-    else if (f.sipClear) db.prepare("UPDATE users SET sip_password_enc = '' WHERE id = ?").run(t.id);
+    await db.run('UPDATE users SET name = ?, role = ?, team_id = ?, phone = ?, sip_extension = ?, sip_auth_id = ?, session_version = session_version + ? WHERE id = ?', f.name, f.role, f.teamId, f.phone, f.ext, f.authId, roleChanged ? 1 : 0, t.id);
+    if (f.sipPassword) (await db.run('UPDATE users SET sip_password_enc = ? WHERE id = ?', secret.encrypt(f.sipPassword), t.id));
+    else if (f.sipClear) (await db.run("UPDATE users SET sip_password_enc = '' WHERE id = ?", t.id));
     // টিম লিডার আর টিম লিডার না থাকলে বা অন্য টিমে গেলে, আগের টিমের লিডার পদ খালি
     if (t.role === 'team_leader' && (f.role !== 'team_leader' || f.teamId !== t.team_id)) {
-      db.prepare('UPDATE teams SET leader_id = NULL WHERE leader_id = ?').run(t.id);
+      await db.run('UPDATE teams SET leader_id = NULL WHERE leader_id = ?', t.id);
     }
     const changes = [];
     if (f.name !== t.name) changes.push(`নাম: ${t.name} → ${f.name}`);
@@ -481,32 +483,32 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     if (f.ext !== t.sip_extension) changes.push(`SIP নাম্বার: ${f.ext || 'নেই'}`);
     if (f.sipPassword) changes.push('SIP পাসওয়ার্ড বদল');
     else if (f.sipClear) changes.push('SIP পাসওয়ার্ড মুছে ফেলা');
-    if (changes.length) audit(req, 'ইউজার বদল', `${f.name}: ${changes.join(', ')}`);
+    if (changes.length) await audit(req, 'ইউজার বদল', `${f.name}: ${changes.join(', ')}`);
     flash(req, 'ok', 'সেভ হয়েছে');
     res.redirect(`/users/${t.id}`);
   });
 
-  app.post('/users/:id/active', loadTarget, manageTarget, (req, res) => {
+  app.post('/users/:id/active', loadTarget, manageTarget, async (req, res) => {
     const t = req.target;
     if (t.id === req.user.id) {
       flash(req, 'err', 'নিজের অ্যাকাউন্ট নিজে বন্ধ করা যায় না');
       return res.redirect(`/users/${t.id}`);
     }
-    if (t.active && t.role === 'super_admin' && auth.activeSuperAdmins() <= 1) {
+    if (t.active && t.role === 'super_admin' && (await auth.activeSuperAdmins()) <= 1) {
       flash(req, 'err', 'শেষ সুপার অ্যাডমিন বন্ধ করা যায় না');
       return res.redirect(`/users/${t.id}`);
     }
-    db.prepare('UPDATE users SET active = ?, session_version = session_version + 1 WHERE id = ?').run(t.active ? 0 : 1, t.id);
-    audit(req, t.active ? 'অ্যাকাউন্ট বন্ধ' : 'অ্যাকাউন্ট চালু', t.name);
+    await db.run('UPDATE users SET active = ?, session_version = session_version + 1 WHERE id = ?', t.active ? 0 : 1, t.id);
+    await audit(req, t.active ? 'অ্যাকাউন্ট বন্ধ' : 'অ্যাকাউন্ট চালু', t.name);
     flash(req, 'ok', t.active ? `${t.name} এর অ্যাকাউন্ট বন্ধ করা হয়েছে` : `${t.name} এর অ্যাকাউন্ট চালু করা হয়েছে`);
     res.redirect(`/users/${t.id}`);
   });
 
-  app.post('/users/:id/reset-password', loadTarget, manageTarget, (req, res) => {
+  app.post('/users/:id/reset-password', loadTarget, manageTarget, async (req, res) => {
     const t = req.target;
     const pw = randomPassword();
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, session_version = session_version + 1 WHERE id = ?').run(auth.hashPassword(pw), t.id);
-    audit(req, 'পাসওয়ার্ড রিসেট', t.name);
+    await db.run('UPDATE users SET password_hash = ?, must_change_password = 1, session_version = session_version + 1 WHERE id = ?', auth.hashPassword(pw), t.id);
+    await audit(req, 'পাসওয়ার্ড রিসেট', t.name);
     flash(req, 'ok', `${t.name} এর নতুন অস্থায়ী পাসওয়ার্ড: ${pw} (এখনই লিখে রাখুন, আর দেখা যাবে না)`);
     res.redirect(`/users/${t.id}`);
   });
@@ -540,7 +542,7 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
 <div class="scroll"><table class="perm-table">${rows}</table></div><div class="card-foot"><span class="muted">"ধাপ" লেখা অনুমতিগুলো সেই ধাপের কাজ চালু হলে কাজ করবে</span><button class="btn">${icon('check')}অনুমতি সেভ করুন</button></div></form>`;
   }
 
-  app.post('/users/:id/permissions', loadTarget, manageTarget, (req, res) => {
+  app.post('/users/:id/permissions', loadTarget, manageTarget, async (req, res) => {
     const t = req.target;
     const o = auth.overrides(t);
     const changed = [];
@@ -554,8 +556,8 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
       else continue;
       if (before !== v) changed.push(`${p.label}: ${v === 'd' ? 'রোল অনুযায়ী' : v === '1' ? 'চালু' : 'বন্ধ'}`);
     }
-    db.prepare('UPDATE users SET perms_json = ? WHERE id = ?').run(JSON.stringify(o), t.id);
-    if (changed.length) audit(req, 'অনুমতি বদল', `${t.name}: ${changed.join('; ')}`);
+    await db.run('UPDATE users SET perms_json = ? WHERE id = ?', JSON.stringify(o), t.id);
+    if (changed.length) await audit(req, 'অনুমতি বদল', `${t.name}: ${changed.join('; ')}`);
     flash(req, 'ok', changed.length ? 'অনুমতি সেভ হয়েছে' : 'কিছু বদলায়নি');
     res.redirect(`/users/${t.id}`);
   });
@@ -563,14 +565,10 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
   // ---------- টিম ----------
   const teamsView = (req, res, next) => (can(req, 'teams.manage') || (req.user.panel === 'central' && can(req, 'users.view')) ? next() : forbidden(req, res));
 
-  app.get('/teams', teamsView, (req, res) => {
-    const teams = db
-      .prepare(
-        `SELECT t.*, l.name AS leader_name, l.id AS lid,
+  app.get('/teams', teamsView, async (req, res) => {
+    const teams = (await db.all(`SELECT t.*, l.name AS leader_name, l.id AS lid,
            (SELECT COUNT(*) FROM users u WHERE u.team_id = t.id AND u.active = 1) AS members
-         FROM teams t LEFT JOIN users l ON l.id = t.leader_id ORDER BY t.name`
-      )
-      .all();
+         FROM teams t LEFT JOIN users l ON l.id = t.leader_id ORDER BY t.name`));
     const manage = can(req, 'teams.manage');
     const rows = teams.length
       ? `<div class="scroll"><table><tr><th>টিম</th><th>টিম লিডার</th><th>চালু সদস্য</th></tr>${teams
@@ -583,37 +581,35 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     render(req, res, 'টিম', `${pageHead('টিম', `${bn(teams.length)}টি টিম`)}${create}<div class="card flush">${rows}</div>`, { active: 'teams' });
   });
 
-  app.post('/teams', need('teams.manage'), (req, res) => {
+  app.post('/teams', need('teams.manage'), async (req, res) => {
     const name = String(req.body.name || '').trim().slice(0, 60);
     if (!name) {
       flash(req, 'err', 'টিমের নাম দিন');
       return res.redirect('/teams');
     }
-    if (db.prepare('SELECT 1 FROM teams WHERE name = ?').get(name)) {
+    if ((await db.one('SELECT 1 FROM teams WHERE lower(name) = lower(?)', name))) {
       flash(req, 'err', 'এই নামে টিম আগে থেকেই আছে');
       return res.redirect('/teams');
     }
-    const info = db.prepare('INSERT INTO teams (name, created_at) VALUES (?, ?)').run(name, time.now());
-    audit(req, 'টিম তৈরি', name);
+    const newId = (await db.insert('INSERT INTO teams (name, created_at) VALUES (?, ?)', name, time.now()));
+    await audit(req, 'টিম তৈরি', name);
     flash(req, 'ok', `"${name}" টিম তৈরি হয়েছে। এখন টিম লিডার আর সদস্য যোগ করুন।`);
-    res.redirect(`/teams/${info.lastInsertRowid}`);
+    res.redirect(`/teams/${newId}`);
   });
 
-  function loadTeam(req, res, next) {
-    const t = db.prepare('SELECT * FROM teams WHERE id = ?').get(Number(req.params.id));
+  async function loadTeam(req, res, next) {
+    const t = (await db.one('SELECT * FROM teams WHERE id = ?', Number(req.params.id)));
     if (!t) return res.redirect('/teams');
     req.team = t;
     next();
   }
 
-  app.get('/teams/:id', teamsView, loadTeam, (req, res) => {
+  app.get('/teams/:id', teamsView, loadTeam, async (req, res) => {
     const t = req.team;
     const manage = can(req, 'teams.manage');
-    const members = teamMembers(t.id);
-    const leaders = db.prepare("SELECT id, name, team_id FROM users WHERE role = 'team_leader' AND active = 1 ORDER BY name").all();
-    const candidates = db
-      .prepare("SELECT id, name, role, team_id FROM users WHERE role IN ('agent','team_leader') AND active = 1 AND (team_id IS NULL OR team_id != ?) ORDER BY team_id IS NOT NULL, name")
-      .all(t.id);
+    const members = await teamMembers(t.id);
+    const leaders = (await db.all("SELECT id, name, team_id FROM users WHERE role = 'team_leader' AND active = 1 ORDER BY name"));
+    const candidates = (await db.all("SELECT id, name, role, team_id FROM users WHERE role IN ('agent','team_leader') AND active = 1 AND (team_id IS NULL OR team_id != ?) ORDER BY team_id IS NOT NULL, name", t.id));
     const memberRows = members.length
       ? `<div class="scroll"><table><tr><th>নাম</th><th>রোল</th><th>অবস্থা</th>${manage ? '<th></th>' : ''}</tr>${members
           .map(
@@ -636,12 +632,12 @@ ${candOpts.length ? `${field('এজেন্ট বেছে নিন', `<sele
     const danger = manage
       ? `<form method="post" action="/teams/${t.id}/delete" class="card danger-zone" onsubmit="return confirm('টিমটা মুছে ফেলবেন? সদস্যরা কোনো টিমে থাকবে না।')"><h2>${icon('trash')}টিম মুছে ফেলা</h2><p class="help">সদস্যদের অ্যাকাউন্ট থাকবে, শুধু তারা কোনো টিমে থাকবে না।</p><button class="btn danger small">${icon('trash')}টিম মুছুন</button></form>`
       : '';
-    const leader = t.leader_id ? getUser(t.leader_id) : null;
+    const leader = t.leader_id ? await getUser(t.leader_id) : null;
     render(req, res, t.name, `<a href="/teams" class="crumb">${icon('back')}সব টিম</a>${pageHead(t.name, `টিম লিডার: ${leader ? leader.name : 'ঠিক করা নেই'} · ${bn(members.length)} জন সদস্য`)}
 ${manageCards}<div class="card flush"><div class="card-head"><h2>${icon('team')}সদস্য</h2></div>${memberRows}</div>${danger}`, { active: 'teams' });
   });
 
-  app.post('/teams/:id', need('teams.manage'), loadTeam, (req, res) => {
+  app.post('/teams/:id', need('teams.manage'), loadTeam, async (req, res) => {
     const t = req.team;
     const name = String(req.body.name || '').trim().slice(0, 60);
     const leaderId = req.body.leader_id ? Number(req.body.leader_id) : null;
@@ -649,75 +645,75 @@ ${manageCards}<div class="card flush"><div class="card-head"><h2>${icon('team')}
       flash(req, 'err', 'টিমের নাম দিন');
       return res.redirect(`/teams/${t.id}`);
     }
-    if (db.prepare('SELECT 1 FROM teams WHERE name = ? AND id != ?').get(name, t.id)) {
+    if ((await db.one('SELECT 1 FROM teams WHERE lower(name) = lower(?) AND id != ?', name, t.id))) {
       flash(req, 'err', 'এই নামে আরেকটা টিম আছে');
       return res.redirect(`/teams/${t.id}`);
     }
     let leader = null;
     if (leaderId) {
-      leader = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'team_leader' AND active = 1").get(leaderId);
+      leader = (await db.one("SELECT * FROM users WHERE id = ? AND role = 'team_leader' AND active = 1", leaderId));
       if (!leader) {
         flash(req, 'err', 'টিম লিডার পাওয়া যায়নি (রোল "টিম লিডার" আর চালু থাকতে হবে)');
         return res.redirect(`/teams/${t.id}`);
       }
     }
-    db.transaction(() => {
-      db.prepare('UPDATE teams SET name = ? WHERE id = ?').run(name, t.id);
+    await db.tx(async (db) => {
+      await db.run('UPDATE teams SET name = ? WHERE id = ?', name, t.id);
       if (leader) {
-        db.prepare('UPDATE teams SET leader_id = NULL WHERE leader_id = ? AND id != ?').run(leader.id, t.id);
-        db.prepare('UPDATE users SET team_id = ? WHERE id = ?').run(t.id, leader.id);
+        await db.run('UPDATE teams SET leader_id = NULL WHERE leader_id = ? AND id != ?', leader.id, t.id);
+        await db.run('UPDATE users SET team_id = ? WHERE id = ?', t.id, leader.id);
       }
-      db.prepare('UPDATE teams SET leader_id = ? WHERE id = ?').run(leader ? leader.id : null, t.id);
-    })();
-    audit(req, 'টিম বদল', `${name}: লিডার ${leader ? leader.name : 'নেই'}`);
+      await db.run('UPDATE teams SET leader_id = ? WHERE id = ?', leader ? leader.id : null, t.id);
+    });
+    await audit(req, 'টিম বদল', `${name}: লিডার ${leader ? leader.name : 'নেই'}`);
     flash(req, 'ok', 'সেভ হয়েছে');
     res.redirect(`/teams/${t.id}`);
   });
 
-  app.post('/teams/:id/add', need('teams.manage'), loadTeam, (req, res) => {
+  app.post('/teams/:id/add', need('teams.manage'), loadTeam, async (req, res) => {
     const t = req.team;
     const ids = [].concat(req.body.user_ids || []).map(Number).filter(Boolean);
     const names = [];
-    db.transaction(() => {
+    await db.tx(async (db) => {
       for (const id of ids) {
-        const u = db.prepare("SELECT * FROM users WHERE id = ? AND role IN ('agent','team_leader')").get(id);
+        const u = (await db.one("SELECT * FROM users WHERE id = ? AND role IN ('agent','team_leader')", id));
         if (!u || u.team_id === t.id) continue;
-        if (u.role === 'team_leader') db.prepare('UPDATE teams SET leader_id = NULL WHERE leader_id = ?').run(u.id);
-        db.prepare('UPDATE users SET team_id = ? WHERE id = ?').run(t.id, u.id);
+        if (u.role === 'team_leader') (await db.run('UPDATE teams SET leader_id = NULL WHERE leader_id = ?', u.id));
+        await db.run('UPDATE users SET team_id = ? WHERE id = ?', t.id, u.id);
         names.push(u.name);
       }
-    })();
-    if (names.length) audit(req, 'টিমে সদস্য যোগ', `${t.name}: ${names.join(', ')}`);
+    });
+    if (names.length) await audit(req, 'টিমে সদস্য যোগ', `${t.name}: ${names.join(', ')}`);
     flash(req, names.length ? 'ok' : 'err', names.length ? `${bn(names.length)} জন যোগ হয়েছে` : 'কাউকে বাছা হয়নি');
     res.redirect(`/teams/${t.id}`);
   });
 
-  app.post('/teams/:id/remove', need('teams.manage'), loadTeam, (req, res) => {
+  app.post('/teams/:id/remove', need('teams.manage'), loadTeam, async (req, res) => {
     const t = req.team;
-    const u = getUser(req.body.user_id);
+    const u = await getUser(req.body.user_id);
     if (u && u.team_id === t.id) {
-      db.prepare('UPDATE users SET team_id = NULL WHERE id = ?').run(u.id);
-      if (t.leader_id === u.id) db.prepare('UPDATE teams SET leader_id = NULL WHERE id = ?').run(t.id);
-      audit(req, 'টিম থেকে বাদ', `${t.name}: ${u.name}`);
+      await db.run('UPDATE users SET team_id = NULL WHERE id = ?', u.id);
+      if (t.leader_id === u.id) (await db.run('UPDATE teams SET leader_id = NULL WHERE id = ?', t.id));
+      await audit(req, 'টিম থেকে বাদ', `${t.name}: ${u.name}`);
       flash(req, 'ok', `${u.name} কে টিম থেকে বাদ দেওয়া হয়েছে`);
     }
     res.redirect(`/teams/${t.id}`);
   });
 
-  app.post('/teams/:id/delete', need('teams.manage'), loadTeam, (req, res) => {
+  app.post('/teams/:id/delete', need('teams.manage'), loadTeam, async (req, res) => {
     const t = req.team;
-    db.transaction(() => {
-      db.prepare('UPDATE users SET team_id = NULL WHERE team_id = ?').run(t.id);
-      db.prepare('DELETE FROM teams WHERE id = ?').run(t.id);
-    })();
-    audit(req, 'টিম মুছে ফেলা', t.name);
+    await db.tx(async (db) => {
+      await db.run('UPDATE users SET team_id = NULL WHERE team_id = ?', t.id);
+      await db.run('DELETE FROM teams WHERE id = ?', t.id);
+    });
+    await audit(req, 'টিম মুছে ফেলা', t.name);
     flash(req, 'ok', `"${t.name}" টিম মুছে ফেলা হয়েছে`);
     res.redirect('/teams');
   });
 
   // ---------- রোল ও অনুমতি (শুধু সুপার অ্যাডমিন) ----------
   const EDIT_ROLES = ROLES.filter((r) => r.key !== 'super_admin');
-  app.get('/roles', superOnly, (req, res) => {
+  app.get('/roles', superOnly, async (req, res) => {
     let group = '';
     const rows = PERMISSIONS.map((p) => {
       let g = '';
@@ -735,26 +731,27 @@ ${manageCards}<div class="card flush"><div class="card-head"><h2>${icon('team')}
     render(req, res, 'রোল ও অনুমতি', body, { active: 'roles' });
   });
 
-  app.post('/roles', superOnly, (req, res) => {
-    const up = db.prepare('INSERT INTO role_permissions (role, perm, allowed) VALUES (?, ?, ?) ON CONFLICT(role, perm) DO UPDATE SET allowed = excluded.allowed');
+  app.post('/roles', superOnly, async (req, res) => {
     const changed = [];
-    db.transaction(() => {
+    await db.tx(async (db) => {
       for (const r of EDIT_ROLES) {
         for (const p of PERMISSIONS) {
           const v = req.body[`${r.key}__${p.key}`] === '1' ? 1 : 0;
           if (!!v !== auth.roleDefault(r.key, p.key)) changed.push(`${r.label} — ${p.label}: ${v ? 'চালু' : 'বন্ধ'}`);
-          up.run(r.key, p.key, v);
+          await db.run('INSERT INTO role_permissions (role, perm, allowed) VALUES (?, ?, ?) ON CONFLICT (role, perm) DO UPDATE SET allowed = excluded.allowed', r.key, p.key, v);
         }
       }
-    })();
-    if (changed.length) audit(req, 'রোলের অনুমতি বদল', changed.join('; '));
+    });
+    await dbm.refreshCache();
+    if (changed.length) await audit(req, 'রোলের অনুমতি বদল', changed.join('; '));
     flash(req, 'ok', changed.length ? `${bn(changed.length)}টি অনুমতি বদলানো হয়েছে` : 'কিছু বদলায়নি');
     res.redirect('/roles');
   });
 
-  app.post('/roles/reset', superOnly, (req, res) => {
-    db.prepare('DELETE FROM role_permissions').run();
-    audit(req, 'রোলের অনুমতি শুরুর মানে ফেরত');
+  app.post('/roles/reset', superOnly, async (req, res) => {
+    await db.run('DELETE FROM role_permissions');
+    await dbm.refreshCache();
+    await audit(req, 'রোলের অনুমতি শুরুর মানে ফেরত');
     flash(req, 'ok', 'সব রোলের অনুমতি শুরুর মানে ফিরিয়ে নেওয়া হয়েছে');
     res.redirect('/roles');
   });
@@ -770,11 +767,11 @@ ${manageCards}<div class="card flush"><div class="card-head"><h2>${icon('team')}
   ];
   const wssOk = (v) => !v || /^wss?:\/\/[^\s]+$/i.test(v);
 
-  app.get('/settings', superOnly, (req, res) => {
+  app.get('/settings', superOnly, async (req, res) => {
     const fields = SIP_SETTINGS.map((f) => field(f.label, `<input type="text" name="${f.key}" value="${esc(dbm.setting(f.key))}" placeholder="${esc(f.ph)}" autocomplete="off">`, f.help)).join('');
     const turnPw = field('TURN পাসওয়ার্ড', `<input type="password" name="sip_turn_password" autocomplete="new-password" placeholder="${dbm.setting('sip_turn_password_enc') ? '•••••••• (রাখা আছে)' : 'দেওয়া নেই'}">`);
-    const withSip = db.prepare("SELECT COUNT(*) c FROM users WHERE active = 1 AND sip_extension != '' AND sip_password_enc != ''").get().c;
-    const agents = db.prepare("SELECT COUNT(*) c FROM users WHERE active = 1 AND role IN ('agent','team_leader')").get().c;
+    const withSip = (await db.one("SELECT COUNT(*) c FROM users WHERE active = 1 AND sip_extension != '' AND sip_password_enc != ''")).c;
+    const agents = (await db.one("SELECT COUNT(*) c FROM users WHERE active = 1 AND role IN ('agent','team_leader')")).c;
     const warn = secret.available() ? '' : '<div class="warn">গোপন চাবির ফাইল (data/secret.key) তৈরি করা যায়নি — data ফোল্ডারে লেখার অনুমতি দেখুন।</div>';
     const mother = `<div class="form-grid">
 ${field('মাদার SIP নাম্বার / ইউজারনেম', `<input type="text" name="mother_sip_user" value="${esc(dbm.setting('mother_sip_user'))}" autocomplete="off">`, 'মাদার প্যানেলের নিজস্ব নাম্বার — গণহারে কল/ব্রডকাস্ট এখান থেকে যাবে')}
@@ -792,15 +789,15 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
     render(req, res, 'সেটিংস', body, { active: 'settings' });
   });
 
-  app.post('/settings', superOnly, (req, res) => {
+  app.post('/settings', superOnly, async (req, res) => {
     const vals = Object.fromEntries(SIP_SETTINGS.map((f) => [f.key, String(req.body[f.key] || '').trim().slice(0, 300)]));
     if (!wssOk(vals.sip_wss_url)) {
       flash(req, 'err', 'WebSocket ঠিকানা wss:// দিয়ে শুরু হতে হবে');
       return res.redirect('/settings');
     }
     vals.sip_domain = vals.sip_domain.replace(/^sips?:/i, '').replace(/\/.*$/, '');
-    for (const [k, v] of Object.entries(vals)) dbm.setSetting(k, v);
-    for (const k of ['mother_sip_user', 'mother_sip_auth_id']) dbm.setSetting(k, String(req.body[k] || '').trim().slice(0, 60));
+    for (const [k, v] of Object.entries(vals)) await dbm.setSetting(k, v);
+    for (const k of ['mother_sip_user', 'mother_sip_auth_id']) await dbm.setSetting(k, String(req.body[k] || '').trim().slice(0, 60));
     for (const [field, keyName] of [['sip_turn_password', 'sip_turn_password_enc'], ['mother_sip_password', 'mother_sip_password_enc']]) {
       const v = String(req.body[field] || '');
       if (!v) continue;
@@ -808,9 +805,9 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
         flash(req, 'err', 'পাসওয়ার্ড রাখা যায়নি — data ফোল্ডারে লেখার অনুমতি দেখুন');
         return res.redirect('/settings');
       }
-      dbm.setSetting(keyName, secret.encrypt(v.slice(0, 200)));
+      await dbm.setSetting(keyName, secret.encrypt(v.slice(0, 200)));
     }
-    audit(req, 'SIP সেটিংস বদল', `সার্ভার: ${vals.sip_domain || 'নেই'}`);
+    await audit(req, 'SIP সেটিংস বদল', `সার্ভার: ${vals.sip_domain || 'নেই'}`);
     flash(req, 'ok', 'সেভ হয়েছে');
     res.redirect('/settings');
   });
@@ -818,7 +815,7 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
   // ---------- ফোনের API ----------
   const apiNeed = (perm) => (req, res, next) => (can(req, perm) ? next() : res.status(403).json({ error: 'forbidden' }));
 
-  app.get('/api/softphone/config', apiNeed('calls.make'), (req, res) => {
+  app.get('/api/softphone/config', apiNeed('calls.make'), async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const u = req.user;
     const wss = dbm.setting('sip_wss_url');
@@ -847,33 +844,33 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
   const CALL_STATUSES = ['answered', 'missed', 'no_answer', 'busy', 'cancelled', 'rejected', 'failed'];
   const cleanNumber = (n) => String(n || '').replace(/[^\d*#+]/g, '').slice(0, 30);
 
-  app.post('/api/calls', apiNeed('calls.make'), (req, res) => {
+  app.post('/api/calls', apiNeed('calls.make'), async (req, res) => {
     const direction = req.body && req.body.direction === 'in' ? 'in' : 'out';
     const number = cleanNumber(req.body && req.body.number);
     if (!number) return res.status(400).json({ error: 'number' });
-    const info = db.prepare('INSERT INTO call_log (user_id, direction, number, started_at) VALUES (?, ?, ?, ?)').run(req.user.id, direction, number, time.now());
-    res.json({ id: info.lastInsertRowid });
+    const newId = (await db.insert('INSERT INTO call_log (user_id, direction, number, started_at) VALUES (?, ?, ?, ?)', req.user.id, direction, number, time.now()));
+    res.json({ id: newId });
   });
 
-  app.patch('/api/calls/:id', apiNeed('calls.make'), (req, res) => {
-    const c = db.prepare('SELECT * FROM call_log WHERE id = ? AND user_id = ?').get(Number(req.params.id), req.user.id);
+  app.patch('/api/calls/:id', apiNeed('calls.make'), async (req, res) => {
+    const c = (await db.one('SELECT * FROM call_log WHERE id = ? AND user_id = ?', Number(req.params.id), req.user.id));
     if (!c) return res.status(404).json({ error: 'not found' });
     const ev = req.body && req.body.event;
     if (ev === 'answered' && !c.answered_at && !c.ended_at) {
-      db.prepare("UPDATE call_log SET answered_at = ?, status = 'talking' WHERE id = ?").run(time.now(), c.id);
+      await db.run("UPDATE call_log SET answered_at = ?, status = 'talking' WHERE id = ?", time.now(), c.id);
     } else if (ev === 'ended' && !c.ended_at) {
       const now = time.now();
       let st = CALL_STATUSES.includes(req.body.status) ? req.body.status : 'failed';
       if (c.answered_at) st = 'answered';
       const dur = c.answered_at ? Math.max(0, Math.round((time.parse(now) - time.parse(c.answered_at)) / 1000)) : 0;
-      db.prepare('UPDATE call_log SET ended_at = ?, status = ?, cause = ?, duration = ? WHERE id = ?').run(now, st, String(req.body.cause || '').slice(0, 80) || null, dur, c.id);
+      await db.run('UPDATE call_log SET ended_at = ?, status = ?, cause = ?, duration = ? WHERE id = ?', now, st, String(req.body.cause || '').slice(0, 80) || null, dur, c.id);
     }
     res.json({ ok: true });
   });
 
-  app.get('/api/calls/recent', apiNeed('calls.make'), (req, res) => {
+  app.get('/api/calls/recent', apiNeed('calls.make'), async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    const calls = db.prepare('SELECT id, direction, number, status, started_at, duration FROM call_log WHERE user_id = ? ORDER BY id DESC LIMIT 8').all(req.user.id);
+    const calls = (await db.all('SELECT id, direction, number, status, started_at, duration FROM call_log WHERE user_id = ? ORDER BY id DESC LIMIT 8', req.user.id));
     res.json({ calls });
   });
 
@@ -881,7 +878,7 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
   const CALL_LABEL = { answered: ['কথা হয়েছে', 'green'], talking: ['কথা চলছে', 'blue'], calling: ['চলছে', 'blue'], missed: ['মিসড', 'red'], no_answer: ['ধরেনি', 'amber'], busy: ['ব্যস্ত', 'amber'], cancelled: ['বাতিল', 'gray'], rejected: ['কেটে দিয়েছে', 'red'], failed: ['হয়নি', 'red'] };
   const fmtDur = (s) => (s ? `${bn(Math.floor(s / 60))}:${bn(String(s % 60).padStart(2, '0'))}` : '—');
 
-  app.get('/calls', (req, res) => {
+  app.get('/calls', async (req, res) => {
     const u = req.user;
     let scope = 'own';
     if (can(req, 'calls.view_all')) scope = 'all';
@@ -910,7 +907,7 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
       params.push(st);
     }
     if (String(q).trim()) {
-      where.push('c.number LIKE ?');
+      where.push('c.number ILIKE ?');
       params.push(`%${cleanNumber(q)}%`);
     }
     const today = time.now().slice(0, 10);
@@ -922,9 +919,9 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
       params.push(time.daysAgo(7));
     }
     const sqlWhere = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const rows = db.prepare(`SELECT c.*, x.name AS agent FROM call_log c JOIN users x ON x.id = c.user_id ${sqlWhere} ORDER BY c.id DESC LIMIT 300`).all(...params);
-    const sum = db.prepare(`SELECT COUNT(*) total, SUM(c.status = 'answered') answered, SUM(c.direction = 'out') outgoing, SUM(c.direction = 'in') incoming, SUM(c.duration) talk FROM call_log c JOIN users x ON x.id = c.user_id ${sqlWhere}`).get(...params);
-    const people = scope === 'own' ? [] : db.prepare(`SELECT id, name FROM users WHERE role IN ('agent','team_leader') ${scope === 'team' ? 'AND team_id = ?' : ''} ORDER BY name`).all(...(scope === 'team' ? [u.team_id] : []));
+    const rows = (await db.all(`SELECT c.*, x.name AS agent FROM call_log c JOIN users x ON x.id = c.user_id ${sqlWhere} ORDER BY c.id DESC LIMIT 300`, ...params));
+    const sum = (await db.one(`SELECT COUNT(*) total, COUNT(*) FILTER (WHERE c.status = 'answered') answered, COUNT(*) FILTER (WHERE c.direction = 'out') outgoing, COUNT(*) FILTER (WHERE c.direction = 'in') incoming, COALESCE(SUM(c.duration), 0) talk FROM call_log c JOIN users x ON x.id = c.user_id ${sqlWhere}`, ...params));
+    const people = scope === 'own' ? [] : (await db.all(`SELECT id, name FROM users WHERE role IN ('agent','team_leader') ${scope === 'team' ? 'AND team_id = ?' : ''} ORDER BY name`, ...(scope === 'team' ? [u.team_id] : [])));
     const filters = `<form class="filters" method="get" action="/calls">
 <label><span>নাম্বার</span><input type="search" name="q" value="${esc(q)}" placeholder="নাম্বার খুঁজুন"></label>
 ${people.length ? `<label><span>এজেন্ট</span><select name="who">${options([['', 'সবাই'], ...people.map((p) => [p.id, p.name])], who)}</select></label>` : ''}
@@ -955,14 +952,14 @@ ${people.length ? `<label><span>এজেন্ট</span><select name="who">${op
       .join('')}</table></div>`;
   }
 
-  app.get('/audit', need('audit.view'), (req, res) => {
+  app.get('/audit', need('audit.view'), async (req, res) => {
     const page = Math.max(1, Number(req.query.page) || 1);
     const per = 100;
     const q = String(req.query.q || '').trim();
-    const where = q ? 'WHERE user_name LIKE ? OR action LIKE ? OR details LIKE ?' : '';
+    const where = q ? 'WHERE user_name ILIKE ? OR action ILIKE ? OR details ILIKE ?' : '';
     const params = q ? [`%${q}%`, `%${q}%`, `%${q}%`] : [];
-    const total = db.prepare(`SELECT COUNT(*) c FROM audit_log ${where}`).get(...params).c;
-    const rows = db.prepare(`SELECT * FROM audit_log ${where} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...params, per, (page - 1) * per);
+    const total = (await db.one(`SELECT COUNT(*) c FROM audit_log ${where}`, ...params)).c;
+    const rows = (await db.all(`SELECT * FROM audit_log ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...params, per, (page - 1) * per));
     const pages = Math.max(1, Math.ceil(total / per));
     const qs = (p) => `/audit?page=${p}${q ? `&q=${encodeURIComponent(q)}` : ''}`;
     const nav = `<div class="card-foot"><span class="muted">পেজ ${bn(page)} / ${bn(pages)} · মোট ${bn(total)}</span><div class="row">${page > 1 ? `<a class="btn ghost small" href="${qs(page - 1)}">আগের</a>` : ''}${page < pages ? `<a class="btn ghost small" href="${qs(page + 1)}">পরের</a>` : ''}</div></div>`;
@@ -982,11 +979,16 @@ ${people.length ? `<label><span>এজেন্ট</span><select name="who">${op
 }
 
 if (require.main === module) {
-  dbm.init();
-  const created = auth.bootstrap();
-  if (created) console.log('প্রথম সুপার অ্যাডমিন তৈরি হয়েছে — প্রথম লগইনে পাসওয়ার্ড বদলাতে হবে');
-  const port = Number(process.env.PORT) || 3200;
-  createApp().listen(port, process.env.HOST || '127.0.0.1', () => console.log(`কল সেন্টার CRM চলছে: http://127.0.0.1:${port}`));
+  (async () => {
+    await dbm.init();
+    const created = await auth.bootstrap();
+    if (created) console.log('প্রথম সুপার অ্যাডমিন তৈরি হয়েছে — প্রথম লগইনে পাসওয়ার্ড বদলাতে হবে');
+    const port = Number(process.env.PORT) || 3200;
+    createApp().listen(port, process.env.HOST || '127.0.0.1', () => console.log(`কল সেন্টার CRM চলছে: http://127.0.0.1:${port}`));
+  })().catch((e) => {
+    console.error('প্যানেল চালু হয়নি:', e.message);
+    process.exit(1);
+  });
 }
 
 module.exports = { createApp, DEFAULTS };

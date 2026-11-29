@@ -8,9 +8,7 @@ const path = require('path');
 let cached = null;
 
 function keyFile() {
-  const dbPath = process.env.DB_PATH || './data/crm.db';
-  const dir = dbPath === ':memory:' ? './data' : path.dirname(path.resolve(dbPath));
-  return path.join(dir, 'secret.key');
+  return path.join(path.resolve(process.env.DATA_DIR || './data'), 'secret.key');
 }
 
 function key() {
