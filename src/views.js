@@ -301,6 +301,60 @@ th,td{padding:9px 10px}
 .filters label{display:block;min-width:150px;flex:1}
 .filters label span{display:block;font-size:12.5px;color:var(--muted);margin-bottom:4px;font-weight:600}
 .filters .btn{height:40px}
+/* ---- ফোন (ডান কোনা) ---- */
+#phone{position:fixed;right:22px;bottom:22px;z-index:60;font-size:14px}
+#phone [hidden]{display:none !important}
+.ph-fab{width:58px;height:58px;border-radius:50%;border:0;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;cursor:pointer;box-shadow:0 10px 26px -6px rgba(14,122,102,.55);position:relative;margin-left:auto;transition:transform .15s}
+.ph-fab:hover{transform:scale(1.05)}.ph-fab svg{width:25px;height:25px}
+#phone.in-call .ph-fab{background:#16a34a;animation:phpulse 1.6s infinite}
+@keyframes phpulse{0%{box-shadow:0 0 0 0 rgba(22,163,74,.5)}70%{box-shadow:0 0 0 14px rgba(22,163,74,0)}100%{box-shadow:0 0 0 0 rgba(22,163,74,0)}}
+.ph-dot{position:absolute;right:3px;top:3px;width:13px;height:13px;border-radius:50%;border:2px solid var(--surface);background:#9aa5a0}
+.ph-dot.on{background:#22c55e}.ph-dot.wait{background:#f2b33d}.ph-dot.err{background:#ef4444}
+.ph-panel{position:absolute;right:0;bottom:72px;width:320px;max-height:calc(100vh - 110px);overflow-y:auto;overflow-x:hidden;background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow-lg),0 0 0 1px rgba(0,0,0,.02)}
+.ph-head{display:flex;align-items:center;justify-content:space-between;padding:13px 14px 11px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--surface);z-index:1}
+.ph-head b{display:block;font-size:15px}.ph-state{color:var(--muted);font-size:12.5px}
+#phone[data-reg=on] .ph-state{color:var(--green)}#phone[data-reg=err] .ph-state{color:var(--red)}
+.ph-icon{border:0;background:transparent;color:var(--muted);width:34px;height:34px;border-radius:9px;display:grid;place-items:center;cursor:pointer}
+.ph-icon:hover{background:var(--surface-2);color:var(--ink)}.ph-icon svg{width:19px;height:19px}
+.ph-body{padding:14px 16px 16px}
+.ph-display{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line);margin-bottom:12px}
+.ph-number{flex:1;min-width:0;width:auto !important;border:0 !important;box-shadow:none !important;font-size:24px !important;font-weight:600;letter-spacing:.04em;text-align:center;padding:6px 0 !important;background:transparent !important;font-variant-numeric:tabular-nums}
+.ph-keys{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.ph-key{border:1px solid var(--line);background:var(--surface-2);border-radius:14px;height:54px;cursor:pointer;color:var(--ink);display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;font:inherit;transition:background .1s}
+.ph-key:hover{background:var(--accent-soft);border-color:var(--accent-soft)}.ph-key:active{transform:scale(.97)}
+.ph-key b{font-size:21px;font-weight:600}.ph-key small{font-size:9.5px;color:var(--muted);letter-spacing:.12em;min-height:11px}
+.ph-keys.small .ph-key{height:42px}.ph-keys.small .ph-key b{font-size:17px}
+.ph-actions{display:flex;justify-content:center;gap:14px;margin:14px 0 4px}
+.ph-call,.ph-answer,.ph-hangup{border:0;border-radius:999px;height:50px;padding:0 24px;display:flex;align-items:center;gap:9px;font:inherit;font-weight:600;cursor:pointer;color:#fff}
+.ph-call svg,.ph-answer svg,.ph-hangup svg{width:20px;height:20px}
+.ph-call,.ph-answer{background:#16a34a}.ph-call:hover,.ph-answer:hover{background:#15803d}
+.ph-hangup{background:#dc2626}.ph-hangup:hover{background:#b91c1c}.ph-hangup svg{transform:rotate(135deg)}
+.ph-sub{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12.5px;font-weight:600;margin:14px 0 6px}.ph-sub svg{width:14px;height:14px}
+.ph-recent{list-style:none;margin:0;padding:0;max-height:180px;overflow:auto}
+.ph-recent button{width:100%;display:flex;gap:10px;align-items:center;border:0;background:transparent;padding:7px 6px;border-radius:9px;cursor:pointer;text-align:left;color:var(--ink);font:inherit}
+.ph-recent button:hover{background:var(--surface-2)}
+.ph-recent b{display:block;font-size:14px;font-variant-numeric:tabular-nums}.ph-recent small{color:var(--muted);font-size:12px}
+.ph-dir{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;font-size:14px;background:var(--blue-bg);color:var(--blue);flex:none}.ph-dir.in{background:var(--green-bg);color:var(--green)}
+.ph-empty{color:var(--muted);font-size:13px;padding:6px}
+.ph-peer{text-align:center;padding:8px 0 4px}
+.ph-avatar{width:64px;height:64px;border-radius:50%;margin:0 auto 10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)}.ph-avatar svg{width:28px;height:28px}
+.ph-peer b{display:block;font-size:22px;font-variant-numeric:tabular-nums}.ph-peer small{display:block;color:var(--muted)}
+.ph-status{display:inline-block;margin-top:8px;font-weight:600;color:var(--accent)}
+.ph-timer{display:block;font-size:28px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:2px}
+.ph-incall{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0 6px}
+.ph-incall.disabled{opacity:.4;pointer-events:none}
+.ph-tool{border:1px solid var(--line);background:var(--surface-2);border-radius:12px;padding:9px 2px 7px;display:flex;flex-direction:column;align-items:center;gap:4px;cursor:pointer;color:var(--ink-2);font:inherit;font-size:11.5px}
+.ph-tool svg{width:19px;height:19px}.ph-tool.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.ph-dtmf-show{text-align:center;font-size:18px;letter-spacing:.2em;min-height:26px;font-variant-numeric:tabular-nums}
+.ph-transfer{display:flex;gap:8px;margin-top:8px}.ph-small-btn{border:0;background:var(--accent);color:var(--accent-ink);border-radius:9px;padding:0 14px;font:inherit;font-weight:600;cursor:pointer}
+.ph-msg{margin-top:12px;padding:10px 12px;border-radius:11px;background:var(--amber-bg);color:var(--amber);font-size:13px}
+.ph-toast{position:absolute;right:0;bottom:72px;background:var(--ink);color:var(--bg);padding:9px 14px;border-radius:10px;font-size:13px;white-space:nowrap;box-shadow:var(--shadow-lg)}
+#phone.open .ph-toast{bottom:auto;top:-46px}
+.call-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--accent-soft);background:var(--accent-soft);color:var(--accent);border-radius:8px;padding:3px 11px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.call-btn:hover{background:var(--accent);color:var(--accent-ink)}.call-btn .ic{width:14px;height:14px}
+/* বড় স্ক্রিনে ফোন খোলা থাকলে পেজের লেখা ফোনের নিচে ঢাকা পড়ে না */
+@media (min-width:1100px){body.phone-open .content{padding-right:340px}body.phone-open .ph-panel{bottom:0;max-height:calc(100vh - 44px)}body.phone-open .ph-fab{display:none}}
+@media (max-width:600px){#phone{right:14px;bottom:14px}.ph-panel{width:calc(100vw - 28px);bottom:68px}.ph-fab{width:54px;height:54px}}
 `;
 
 // পেজ লোডের আগেই থিম বসানো, যাতে সাদা ঝলক না দেখায়
@@ -349,7 +403,7 @@ function sidebar(user, nav) {
 </aside>`;
 }
 
-function layout({ title, body, flash, user, nav }) {
+function layout({ title, body, flash, user, nav, phone }) {
   const fl = flash
     ? `<div class="flash ${flash.type === 'err' ? 'err' : 'ok'}">${icon(flash.type === 'err' ? 'x' : 'check')}<div>${esc(flash.text)}</div></div>`
     : '';
@@ -367,7 +421,8 @@ ${THEME_HEAD}<style>${CSS}</style>${THEME_TOGGLE}</head><body>`;
   return `${head}<div class="app"><input type="checkbox" id="nav-toggle" class="nav-toggle">
 <header class="topbar"><a class="brand" href="/">${LOGO()}<span>${APP_NAME}</span></a><label for="nav-toggle" aria-label="মেনু">${icon('menu')}</label></header>
 ${sidebar(user, nav)}<label for="nav-toggle" class="backdrop"></label>
-<div class="content"><main>${fl}${body}</main></div></div></body></html>`;
+<div class="content"><main>${fl}${body}</main></div></div>
+<script src="/static/app.js" defer></script>${phone ? '<div id="phone"></div><script src="/static/vendor/jssip.min.js" defer></script><script src="/static/softphone.js" defer></script>' : ''}</body></html>`;
 }
 
 function pageHead(title, sub, actions = '') {
@@ -382,4 +437,8 @@ function options(list, selected) {
   return list.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(selected ?? '') ? 'selected' : ''}>${esc(l)}</option>`).join('');
 }
 
-module.exports = { esc, bn, icon, stat, initials, layout, rolePill, pageHead, field, options, APP_NAME };
+function callButton(number, label = 'কল') {
+  return `<button type="button" class="call-btn" data-call="${esc(number)}">${icon('phone')}${esc(label)}</button>`;
+}
+
+module.exports = { callButton, esc, bn, icon, stat, initials, layout, rolePill, pageHead, field, options, APP_NAME };

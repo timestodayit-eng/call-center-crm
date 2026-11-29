@@ -6,7 +6,9 @@
   "private": true,
   "scripts": {
     "start": "node src/server.js",
-    "test": "node test/run-test.js"
+    "test": "node test/run-test.js",
+    "build:vendor": "esbuild node_modules/jssip/lib/JsSIP.js --bundle --minify --format=iife --global-name=JsSIP --platform=browser --outfile=public/vendor/jssip.min.js",
+    "test:phone": "node test/phone-test.js"
   },
   "engines": {
     "node": ">=22"
@@ -17,5 +19,10 @@
     "dotenv": "^18.0.10",
     "express": "^4.22.3",
     "express-session": "^1.19.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "jssip": "^3.13.9",
+    "ws": "^8.23.1"
   }
 }
