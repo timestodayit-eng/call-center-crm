@@ -192,7 +192,7 @@ table tr:first-child:hover th{background:var(--surface-2)}
 .row form{margin:0}
 
 /* ---- ফর্ম ---- */
-input[type=text],input[type=password],input[type=number],input[type=time],input[type=search],input[type=date],textarea,select{font:inherit;font-size:14.5px;border:1px solid var(--line-strong);border-radius:9px;padding:8px 12px;background:var(--surface);color:var(--ink);width:100%;transition:border-color .15s,box-shadow .15s}
+input[type=text],input[type=password],input[type=number],input[type=time],input[type=search],input[type=date],input[type=tel],input[type=datetime-local],textarea,select{font:inherit;font-size:14.5px;border:1px solid var(--line-strong);border-radius:9px;padding:8px 12px;background:var(--surface);color:var(--ink);width:100%;transition:border-color .15s,box-shadow .15s}
 input:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}
 input::placeholder,textarea::placeholder{color:var(--muted);opacity:.8}
 select{appearance:none;-webkit-appearance:none;padding-right:34px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238a948f' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;background-size:16px}
@@ -422,7 +422,7 @@ ${THEME_HEAD}<style>${CSS}</style>${THEME_TOGGLE}</head><body>`;
 <header class="topbar"><a class="brand" href="/">${LOGO()}<span>${APP_NAME}</span></a><label for="nav-toggle" aria-label="মেনু">${icon('menu')}</label></header>
 ${sidebar(user, nav)}<label for="nav-toggle" class="backdrop"></label>
 <div class="content"><main>${fl}${body}</main></div></div>
-<script src="/static/app.js" defer></script>${phone ? '<div id="phone"></div><script src="/static/vendor/jssip.min.js" defer></script><script src="/static/softphone.js" defer></script>' : ''}</body></html>`;
+<script src="/static/app.js" defer></script><script src="/static/leads.js" defer></script>${phone ? '<div id="phone"></div><script src="/static/vendor/jssip.min.js" defer></script><script src="/static/softphone.js" defer></script>' : ''}</body></html>`;
 }
 
 function pageHead(title, sub, actions = '') {

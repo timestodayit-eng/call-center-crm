@@ -22,6 +22,11 @@ const PERMISSIONS = [
   { group: 'কল ও মিসড কল', key: 'calls.view_team', label: 'নিজের টিমের কল ও মিসড কল দেখা', phase: 2 },
   { group: 'কল ও মিসড কল', key: 'missed.assign', label: 'মিসড কল এজেন্টকে দেওয়া বা অন্যজনকে সরিয়ে দেওয়া', phase: 2 },
   { group: 'কল ও মিসড কল', key: 'calls.make', label: 'প্যানেল থেকে কল দেওয়া (SIP)', phase: 4 },
+  { group: 'লিড সেন্টার', key: 'leads.own', label: 'নিজের লিড দেখা, নতুন লিড যোগ করা, ফলো-আপ ও রিমার্ক দেওয়া', phase: 1 },
+  { group: 'লিড সেন্টার', key: 'leads.view_team', label: 'নিজের টিমের সবার লিড দেখা ও টিমের মধ্যে দায়িত্ব বদলানো', phase: 1 },
+  { group: 'লিড সেন্টার', key: 'leads.view_all', label: 'সবার লিড দেখা ও যে কাউকে দায়িত্ব দেওয়া', phase: 1 },
+  { group: 'লিড সেন্টার', key: 'leads.assign', label: 'কাউকে না দেওয়া লিড এজেন্টদের মধ্যে ভাগ করে দেওয়া', phase: 1 },
+  { group: 'লিড সেন্টার', key: 'leads.export', label: 'লিডের তালিকা এক্সেলে নামানো', phase: 1 },
   { group: 'কাস্টমার', key: 'customers.view_all', label: 'সব কাস্টমারের প্রোফাইল দেখা', phase: 2 },
   { group: 'কাস্টমার', key: 'customers.edit', label: 'কাস্টমারের তথ্য ঠিক করা, ডুপ্লিকেট মেলানো, ব্ল্যাকলিস্ট', phase: 2 },
   { group: 'কাস্টমার', key: 'customers.full_number', label: 'কাস্টমারের পুরো ফোন নাম্বার দেখা', phase: 2 },
@@ -41,16 +46,18 @@ const DEFAULTS = {
   admin: [
     'users.view', 'users.manage', 'teams.manage', 'team.view', 'audit.view',
     'calls.view_all', 'calls.view_team', 'missed.assign', 'calls.make',
+    'leads.own', 'leads.view_team', 'leads.view_all', 'leads.assign', 'leads.export',
     'customers.view_all', 'customers.edit', 'customers.full_number', 'customers.export',
     'sms.request', 'sms.approve', 'sms.send', 'sms.templates', 'voice.send', 'reports.view', 'qa.review',
   ],
   supervisor: [
     'users.view', 'team.view', 'calls.view_all', 'calls.view_team', 'missed.assign', 'calls.make',
+    'leads.own', 'leads.view_team', 'leads.view_all', 'leads.assign',
     'customers.view_all', 'customers.full_number', 'sms.request', 'sms.approve', 'reports.view', 'qa.review',
   ],
-  moderator: ['users.view', 'customers.view_all', 'customers.edit', 'customers.full_number', 'sms.request', 'sms.approve', 'sms.templates'],
-  team_leader: ['team.view', 'calls.view_team', 'missed.assign', 'calls.make', 'customers.full_number', 'sms.request'],
-  agent: ['calls.make', 'customers.full_number', 'sms.request'],
+  moderator: ['users.view', 'leads.own', 'leads.view_all', 'customers.view_all', 'customers.edit', 'customers.full_number', 'sms.request', 'sms.approve', 'sms.templates'],
+  team_leader: ['team.view', 'leads.own', 'leads.view_team', 'calls.view_team', 'missed.assign', 'calls.make', 'customers.full_number', 'sms.request'],
+  agent: ['leads.own', 'calls.make', 'customers.full_number', 'sms.request'],
 };
 
 function roleLabel(key) {
