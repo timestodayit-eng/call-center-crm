@@ -224,6 +224,7 @@ ${scope === 'own' ? '' : `<td>${l.agent ? esc(l.agent) : '<span class="pill ambe
   // ---------- ফর্ম ----------
   function leadForm(req, l, people) {
     const v = l || {};
+    const fromMissed = Number(req.query.from_missed) || 0;
     const sel = (name, list, val) => `<select name="${name}" required>${options(list, val)}</select>`;
     const who =
       people.length > 0
@@ -231,7 +232,7 @@ ${scope === 'own' ? '' : `<td>${l.agent ? esc(l.agent) : '<span class="pill ambe
         : '';
     return `<div class="card"><h2>${icon('contact')}কাস্টমার</h2><div class="form-grid">
 ${field('পুরো নাম *', `<input type="text" name="name" value="${esc(v.name || '')}" maxlength="120" required>`)}
-${field('মোবাইল নাম্বার *', `<input type="tel" name="phone" value="${esc(l ? (can(req, 'customers.full_number') ? v.phone : '') : req.query.phone || '')}" maxlength="20" ${l && !can(req, 'customers.full_number') ? 'placeholder="বদলাতে চাইলে নতুন নাম্বার লিখুন"' : 'required'} inputmode="tel">`)}
+${!l && fromMissed ? `<input type="hidden" name="from_missed" value="${fromMissed}">` : ''}${field('মোবাইল নাম্বার *', `<input type="tel" name="phone" value="${esc(l ? (can(req, 'customers.full_number') ? v.phone : '') : req.query.phone || '')}" maxlength="20" ${l && !can(req, 'customers.full_number') ? 'placeholder="বদলাতে চাইলে নতুন নাম্বার লিখুন"' : fromMissed ? 'placeholder="মিসড কলের নাম্বার নিজে থেকে বসবে"' : 'required'} inputmode="tel">`)}
 <div>${field('হোয়াটসঅ্যাপ নাম্বার', `<input type="tel" name="whatsapp" value="${esc(can(req, 'customers.full_number') ? v.whatsapp || '' : '')}" maxlength="20" inputmode="tel">`)}
 <label class="row" style="gap:8px;margin:-8px 0 14px;font-size:14px"><input type="checkbox" data-same-as="phone" data-target="whatsapp"> মোবাইল নাম্বারই হোয়াটসঅ্যাপ</label></div>
 ${field('কোন কাজে আগ্রহী', `<input type="text" name="job_interest" value="${esc(v.job_interest || '')}" maxlength="120">`)}
@@ -310,6 +311,10 @@ ${field('নোট', '<textarea name="note" rows="3" maxlength="4000"></textarea
   });
 
   app.post('/leads', need('leads.own'), async (req, res) => {
+    if (!normPhone(req.body.phone) && req.body.from_missed) {
+      const m = await db.one('SELECT caller FROM missed_calls WHERE id = ? AND assigned_to = ?', Number(req.body.from_missed), req.user.id);
+      if (m) req.body.phone = m.caller;
+    }
     const f = await readForm(req, null);
     if (f.error) {
       flash(req, 'err', f.error);

@@ -10,6 +10,7 @@ const { ROLES, ROLE, PERMISSIONS, DEFAULTS, roleLabel, rank } = require('./roles
 const path = require('path');
 const secret = require('./secret');
 const leads = require('./leads');
+const hotline = require('./hotline');
 const { esc, bn, icon, stat, initials, layout, rolePill, pageHead, field, options, callButton } = require('./views');
 
 const AGENT_ROLES = ['team_leader', 'agent'];
@@ -90,7 +91,7 @@ function createApp() {
     if (u.panel === 'agent') {
       n.push({ section: 'আমার কাজ' });
       n.push({ href: '/calls', label: 'আমার কল', icon: 'phone', on: active === 'calls' });
-      n.push({ label: 'আমার মিসড কল', icon: 'phoneMissed', soon: true });
+      n.push({ href: '/missed', label: can(req, 'calls.view_team') && u.team_id ? 'টিমের মিসড কল' : 'আমার মিসড কল', icon: 'phoneMissed', on: active === 'missed' });
       if (can(req, 'leads.own') || can(req, 'leads.view_team')) {
         n.push({ href: '/leads', label: can(req, 'leads.view_team') && u.team_id ? 'টিমের লিড' : 'আমার লিড', icon: 'contact', on: active === 'leads' });
         n.push({ href: '/leads?fu=today', label: 'আজকের ফলো-আপ', icon: 'clock' });
@@ -99,7 +100,8 @@ function createApp() {
     } else {
       n.push({ section: 'কল সেন্টার' });
       if (can(req, 'calls.view_all') || can(req, 'calls.view_team') || can(req, 'calls.make')) n.push({ href: '/calls', label: 'কল', icon: 'phone', on: active === 'calls' });
-      n.push({ label: 'মিসড কল', icon: 'phoneMissed', soon: true });
+      if (can(req, 'calls.view_all')) n.push({ href: '/hotline', label: 'হটলাইনের কল', icon: 'headset', on: active === 'hotline' });
+      n.push({ href: '/missed', label: 'মিসড কল', icon: 'phoneMissed', on: active === 'missed' });
       if (can(req, 'leads.view_all') || can(req, 'leads.own')) n.push({ href: '/leads', label: 'লিড সেন্টার', icon: 'contact', on: active === 'leads' });
       n.push({ label: 'SMS', icon: 'message', soon: true });
       n.push({ label: 'রিপোর্ট', icon: 'bar', soon: true });
@@ -263,7 +265,7 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
     const hello = `<h1>স্বাগতম, ${esc(u.name)}</h1><p class="sub">${esc(u.roleLabel)} · ${esc(u.panelLabel)}${u.team_id ? ` · টিম: ${esc(teamName(u.team_id))}` : ''}</p>`;
     let body;
     if (u.panel === 'agent') {
-      const comingNote = `<div class="status-line">${icon('clock')}<div>হটলাইনের মিসড কল mConnex যুক্ত হলে এখানে দেখা যাবে।</div></div>`;
+      const comingNote = `<div class="status-line">${icon('clock')}<div>হটলাইনে কেউ কল করে না পেলে সেই মিসড কল এখানে আপনার নামে আসবে।</div></div>`;
       let team = '';
       if (u.role === 'team_leader' && u.team_id && can(req, 'team.view')) {
         const members = (await teamMembers(u.team_id)).filter((m) => m.id !== u.id);
@@ -271,9 +273,10 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
       }
       const dayStart = `${time.now().slice(0, 10)} 00:00:00`;
       const mine = await db.one("SELECT COUNT(*) total, COUNT(*) FILTER (WHERE status = 'answered') answered FROM call_log WHERE user_id = ? AND started_at >= ?", u.id, dayStart);
+      const myMissed = await hotline.myOpenCount(u.id);
       const lc = can(req, 'leads.own') ? await leads.countsFor(u.id) : { open: 0, today: 0, overdue: 0 };
       const late = lc.overdue ? `<div class="warn">${bn(lc.overdue)}টি ফলো-আপের সময় পেরিয়ে গেছে। <a href="/leads?fu=overdue">দেখুন</a></div>` : '';
-      body = `${hello}${late}<div class="grid stats">${stat('phone', bn(mine.total), 'আজ আমার কল')}${stat('check', bn(mine.answered), 'আজ কথা হয়েছে', 'green')}${stat('contact', bn(lc.open), 'আমার চালু লিড', 'violet')}${stat('clock', bn(lc.today), 'আজকের ফলো-আপ', 'blue')}</div>${comingNote}${team}`;
+      body = `${hello}${late}<div class="grid stats">${stat('phone', bn(mine.total), 'আজ আমার কল')}${stat('phoneMissed', bn(myMissed), 'আমাকে দেওয়া মিসড কল', 'amber')}${stat('check', bn(mine.answered), 'আজ কথা হয়েছে', 'green')}${stat('contact', bn(lc.open), 'আমার চালু লিড', 'violet')}${stat('clock', bn(lc.today), 'আজকের ফলো-আপ', 'blue')}</div>${comingNote}${team}`;
     } else {
       const count = async (sql, ...p) => (await db.one(sql, ...p)).c;
       const agents = await count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1");
@@ -283,6 +286,8 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
       const noTeam = await count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1 AND team_id IS NULL");
       const today = time.now().slice(0, 10);
       const loggedToday = await count('SELECT COUNT(*) c FROM users WHERE active = 1 AND last_login_at >= ?', `${today} 00:00:00`);
+      const openMissed = can(req, 'missed.assign') ? await hotline.unassignedCount() : 0;
+      const missedWarn = openMissed ? `<div class="warn">${bn(openMissed)}টি মিসড কল এখনো কাউকে দেওয়া হয়নি। <a href="/missed?tab=open">দেখুন</a></div>` : '';
       const warn = noTeam ? `<div class="warn">${bn(noTeam)} জন এজেন্ট কোনো টিমে নেই। <a href="/users?team=none">দেখুন</a></div>` : '';
       const roadmap = [
         ['phoneMissed', 'ধাপ ২: কল ও কাস্টমার', 'mConnex থেকে কল, কাস্টমার প্রোফাইল, মিসড কল এজেন্টদের ভাগ করা, নোট ও ফলো-আপ'],
@@ -298,7 +303,7 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
         recent = `<div class="card flush"><div class="card-head"><h2>${icon('activity')}সাম্প্রতিক কাজ</h2><a class="link-more" href="/audit">সব দেখুন ${icon('arrow')}</a></div>${auditTable(rows)}</div>`;
       }
       const actions = auth.assignableRoles(u).length ? `<a class="btn" href="/users/new">${icon('userPlus')}নতুন ইউজার</a>` : '';
-      body = `<div class="page-head" style="justify-content:space-between"><div>${hello}</div>${actions}</div>${warn}
+      body = `<div class="page-head" style="justify-content:space-between"><div>${hello}</div>${actions}</div>${warn}${missedWarn}
 <div class="grid stats">${stat('headset', bn(agents), 'চালু এজেন্ট')}${stat('team', bn(teams), 'টিম', 'blue')}${stat('users', bn(leaders), 'টিম লিডার', 'green')}${stat('shield', bn(staff), 'মাদার প্যানেলের ইউজার', 'violet')}${stat('check', bn(loggedToday), 'আজ লগইন করেছেন', 'amber')}</div>
 ${recent}<h2 style="margin-top:8px">${icon('clock')}পরের ধাপে যা আসছে</h2><div class="cols">${roadmap}</div>`;
     }
@@ -785,14 +790,14 @@ ${field('মাদার SIP নাম্বার / ইউজারনেম', 
 ${field('মাদার SIP পাসওয়ার্ড', `<input type="password" name="mother_sip_password" autocomplete="new-password" placeholder="${dbm.setting('mother_sip_password_enc') ? '•••••••• (রাখা আছে — বদলাতে নতুনটা লিখুন)' : 'দেওয়া নেই'}">`, 'এনক্রিপ্ট করে রাখা হয়')}
 ${field('মাদার SIP Auth ID (ঐচ্ছিক)', `<input type="text" name="mother_sip_auth_id" value="${esc(dbm.setting('mother_sip_auth_id'))}" autocomplete="off">`)}
 </div>`;
-    const body = `${pageHead('সেটিংস', 'প্যানেলের ফোনের জন্য SIP সার্ভার')}${warn}
+    const body = `${pageHead('সেটিংস', 'প্যানেলের ফোনের SIP সার্ভার আর হটলাইনের mConnex সংযোগ')}${warn}
 <form method="post" action="/settings" class="card setting-card"><h2><span class="ic-box">${icon('phone')}</span>SIP সার্ভার</h2>
 <p class="help">সব এজেন্টের জন্য একই। প্রত্যেক এজেন্টের নিজের SIP নাম্বার আর পাসওয়ার্ড তার প্রোফাইলে (ইউজার ও এজেন্ট → এজেন্টের নাম) দিন।</p>
 <div class="form-grid">${fields}${turnPw}</div>
 <h2 style="margin-top:10px"><span class="ic-box">${icon('building')}</span>মাদার নাম্বার</h2>
 <p class="help">মাদার প্যানেলের কারো নিজের SIP না থাকলে তাঁর প্যানেলের ফোন এই নাম্বার দিয়ে চলবে। পরের ধাপে কল ব্রডকাস্টও এখান থেকে যাবে।</p>
 ${mother}<button class="btn">${icon('check')}সেভ করুন</button></form>
-<div class="status-line">${icon('users')}<div>SIP নাম্বার আর পাসওয়ার্ড দেওয়া আছে: <b>${bn(withSip)}</b> জন (চালু এজেন্ট ও টিম লিডার ${bn(agents)} জন)</div></div>`;
+<div class="status-line">${icon('users')}<div>SIP নাম্বার আর পাসওয়ার্ড দেওয়া আছে: <b>${bn(withSip)}</b> জন (চালু এজেন্ট ও টিম লিডার ${bn(agents)} জন)</div></div>${hotline.settingsCard()}`;
     render(req, res, 'সেটিংস', body, { active: 'settings' });
   });
 
@@ -873,6 +878,7 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
       await db.run('UPDATE call_log SET ended_at = ?, status = ?, cause = ?, duration = ? WHERE id = ?', now, st, String(req.body.cause || '').slice(0, 80) || null, dur, c.id);
       // কথা হয়ে থাকলে লিডের "শেষ যোগাযোগ" আপডেট
       if (c.lead_id && st === 'answered') await db.run('UPDATE leads SET last_contact_at = ? WHERE id = ?', now, c.lead_id);
+      if (st === 'answered' && c.direction === 'out') await hotline.markReached(c.number, req.user);
     }
     res.json({ ok: true });
   });
@@ -977,6 +983,7 @@ ${people.length ? `<label><span>এজেন্ট</span><select name="who">${op
   });
 
   leads.mount(app, { can, need, render, forbidden, flash, audit, teamName, CALL_LABEL, fmtDur });
+  hotline.mount(app, { can, need, render, forbidden, flash, audit, superOnly });
 
   app.use((req, res) => render(req, res, 'পাওয়া যায়নি', `<div class="card"><h2>পেজটা পাওয়া যায়নি</h2><a class="btn ghost" href="/">${icon('back')}ড্যাশবোর্ডে ফিরুন</a></div>`, { status: 404 }));
 
@@ -996,6 +1003,7 @@ if (require.main === module) {
     if (created) console.log('প্রথম সুপার অ্যাডমিন তৈরি হয়েছে — প্রথম লগইনে পাসওয়ার্ড বদলাতে হবে');
     const port = Number(process.env.PORT) || 3200;
     createApp().listen(port, process.env.HOST || '127.0.0.1', () => console.log(`কল সেন্টার CRM চলছে: http://127.0.0.1:${port}`));
+    hotline.startScheduler();
   })().catch((e) => {
     console.error('প্যানেল চালু হয়নি:', e.message);
     process.exit(1);

@@ -5,7 +5,7 @@ module.exports = {
       name: 'call-center-crm',
       script: 'src/server.js',
       exec_mode: 'fork',
-      instances: 1, // পরের ধাপে mConnex থেকে কল টানা হবে — একটার বেশি দেবেন না
+      instances: 1, // mConnex থেকে কল আনা এই প্রসেসেই চলে — একটাই রাখুন
       autorestart: true,
       max_memory_restart: '400M',
       env: { NODE_ENV: 'production' },
