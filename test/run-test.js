@@ -1,0 +1,280 @@
+// পুরো প্যানেলের টেস্ট: লগইন, রোল, অনুমতি, টিম, অডিট
+// চালান: npm test
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-test-'));
+process.env.DB_PATH = path.join(tmp, 'crm.db');
+process.env.INITIAL_ADMIN_USER = 'boss';
+process.env.INITIAL_ADMIN_PASSWORD = 'first-pass-123';
+process.env.SESSION_SECRET = 'test-secret';
+
+const dbm = require('../src/db');
+const auth = require('../src/auth');
+const { createApp } = require('../src/server');
+
+let pass = 0;
+const ok = (cond, msg) => {
+  assert.ok(cond, msg);
+  pass++;
+  console.log('  ✓', msg);
+};
+
+let base;
+
+// কুকি মনে রাখা ছোট্ট ক্লায়েন্ট (রিডাইরেক্ট নিজে অনুসরণ করে না)
+function client() {
+  let cookie = '';
+  async function req(method, url, form) {
+    const headers = {};
+    if (cookie) headers.cookie = cookie;
+    let body;
+    if (form) {
+      const p = new URLSearchParams();
+      for (const [k, v] of Object.entries(form)) [].concat(v).forEach((x) => p.append(k, String(x)));
+      body = p.toString();
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+    }
+    const res = await fetch(base + url, { method, headers, body, redirect: 'manual' });
+    const set = res.headers.getSetCookie();
+    if (set.length) cookie = set.map((c) => c.split(';')[0]).join('; ');
+    const text = await res.text();
+    return { status: res.status, location: res.headers.get('location'), text };
+  }
+  return {
+    get: (u) => req('GET', u),
+    post: (u, f = {}) => req('POST', u, f),
+    async page(u) {
+      const r = await req('GET', u);
+      return r;
+    },
+    async login(username, password) {
+      return req('POST', '/login', { username, password });
+    },
+  };
+}
+
+// রিডাইরেক্টের পরের পেজের ফ্ল্যাশ মেসেজ পড়া
+async function follow(c, r) {
+  assert.ok(r.location, `রিডাইরেক্ট আশা করা হয়েছিল, পাওয়া গেল ${r.status}`);
+  let next = await c.get(r.location);
+  for (let i = 0; i < 3 && next.location; i++) next = await c.get(next.location);
+  return next;
+}
+
+function userId(username) {
+  return dbm.get().prepare('SELECT id FROM users WHERE username = ?').get(username).id;
+}
+
+async function main() {
+  dbm.init();
+  ok(auth.bootstrap(), '.env থেকে প্রথম সুপার অ্যাডমিন তৈরি');
+  ok(!auth.bootstrap(), 'ইউজার থাকলে আবার তৈরি হয় না');
+  const server = createApp().listen(0, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+
+  console.log('লগইন');
+  const boss = client();
+  let r = await boss.get('/');
+  ok(r.status === 302 && r.location === '/login', 'লগইন ছাড়া ড্যাশবোর্ডে ঢোকা যায় না');
+  r = await boss.login('boss', 'wrong-pass');
+  r = await follow(boss, r);
+  ok(r.text.includes('ইউজারনেম বা পাসওয়ার্ড ভুল'), 'ভুল পাসওয়ার্ডে লগইন হয় না');
+  r = await boss.login('BOSS', 'first-pass-123');
+  ok(r.location === '/', 'ইউজারনেম বড়/ছোট হাতের অক্ষরে সমস্যা নেই');
+  r = await boss.get('/');
+  ok(r.location === '/password', 'প্রথম লগইনে পাসওয়ার্ড বদলাতে বাধ্য');
+  r = await boss.get('/users');
+  ok(r.location === '/password', 'পাসওয়ার্ড না বদলালে অন্য পেজেও যাওয়া যায় না');
+  r = await follow(boss, await boss.post('/password', { current: 'first-pass-123', next: 'short', confirm: 'short' }));
+  ok(r.text.includes('অন্তত ৮ অক্ষরের'), 'ছোট পাসওয়ার্ড নেওয়া হয় না');
+  r = await boss.post('/password', { current: 'first-pass-123', next: 'boss-pass-456', confirm: 'boss-pass-456' });
+  ok(r.location === '/', 'পাসওয়ার্ড বদল সফল');
+  r = await boss.get('/');
+  ok(r.status === 200 && r.text.includes('মাদার প্যানেল') && r.text.includes('রোল ও অনুমতি'), 'সুপার অ্যাডমিন মাদার প্যানেলের ড্যাশবোর্ড দেখেন');
+
+  console.log('ইউজার তৈরি');
+  r = await boss.post('/users', { name: 'আদনান', username: 'adnan', role: 'admin', password: 'admin-pass-1', phone: '01711000000' });
+  ok(r.status === 302 && /\/users\/\d+/.test(r.location), 'সুপার অ্যাডমিন অ্যাডমিন বানালেন');
+  r = await follow(boss, await boss.post('/users', { name: 'ডুপ্লিকেট', username: 'ADNAN', role: 'agent', password: 'xxxxxxxx1' }));
+  ok(r.text.includes('আগে থেকেই আছে'), 'একই ইউজারনেম দুবার হয় না');
+  r = await follow(boss, await boss.post('/users', { name: 'অটো', username: 'auto1', role: 'agent' }));
+  ok(/অস্থায়ী পাসওয়ার্ড: [A-Za-z0-9]{10}/.test(r.text), 'পাসওয়ার্ড খালি রাখলে নিজে থেকে তৈরি হয়ে একবার দেখায়');
+
+  const admin = client();
+  await admin.login('adnan', 'admin-pass-1');
+  await admin.post('/password', { current: 'admin-pass-1', next: 'admin-pass-2', confirm: 'admin-pass-2' });
+  r = await follow(admin, await admin.post('/users', { name: 'ভুয়া বস', username: 'fakeboss', role: 'super_admin', password: 'xxxxxxxx1' }));
+  ok(r.text.includes('এই রোল দেওয়ার অনুমতি আপনার নেই'), 'অ্যাডমিন সুপার অ্যাডমিন বানাতে পারেন না');
+  r = await follow(admin, await admin.post('/users', { name: 'আরেক অ্যাডমিন', username: 'admin2', role: 'admin', password: 'xxxxxxxx1' }));
+  ok(r.text.includes('এই রোল দেওয়ার অনুমতি আপনার নেই'), 'অ্যাডমিন সমান রোলের ইউজার বানাতে পারেন না');
+  for (const [name, username, role] of [
+    ['সুমি', 'sumi', 'supervisor'],
+    ['মিনা', 'mina', 'moderator'],
+    ['রাকিব', 'rakib', 'team_leader'],
+    ['তানিয়া', 'tania', 'team_leader'],
+    ['করিম', 'karim', 'agent'],
+    ['জাহিদ', 'jahid', 'agent'],
+    ['নাদিয়া', 'nadia', 'agent'],
+  ]) {
+    r = await admin.post('/users', { name, username, role, password: `${username}-pass-1` });
+    assert.ok(/\/users\/\d+/.test(r.location || ''), `${username} তৈরি হয়নি`);
+  }
+  ok(dbm.get().prepare('SELECT COUNT(*) c FROM users').get().c === 10, 'অ্যাডমিন সুপারভাইজার, মডারেটর, টিম লিডার, এজেন্ট বানালেন');
+  r = await follow(admin, await admin.post('/users', { name: 'X', username: 'x1', role: 'agent', password: 'xxxxxxxx1', sip_extension: '' }));
+  await admin.post(`/users/${userId('karim')}`, { name: 'করিম', role: 'agent', sip_extension: '101' });
+  r = await follow(admin, await admin.post(`/users/${userId('jahid')}`, { name: 'জাহিদ', role: 'agent', sip_extension: '101' }));
+  ok(r.text.includes('আগে থেকেই করিম এর'), 'একই SIP এক্সটেনশন দুজনকে দেওয়া যায় না');
+
+  console.log('টিম');
+  r = await admin.post('/teams', { name: 'টিম ঢাকা' });
+  const dhaka = Number(r.location.split('/').pop());
+  r = await admin.post('/teams', { name: 'টিম চট্টগ্রাম' });
+  const ctg = Number(r.location.split('/').pop());
+  r = await follow(admin, await admin.post('/teams', { name: 'টিম ঢাকা' }));
+  ok(r.text.includes('আগে থেকেই আছে'), 'একই নামে দুটো টিম হয় না');
+  r = await follow(admin, await admin.post(`/teams/${dhaka}`, { name: 'টিম ঢাকা', leader_id: userId('karim') }));
+  ok(r.text.includes('টিম লিডার পাওয়া যায়নি'), 'এজেন্টকে টিম লিডার বানানো যায় না');
+  await admin.post(`/teams/${dhaka}`, { name: 'টিম ঢাকা', leader_id: userId('rakib') });
+  await admin.post(`/teams/${dhaka}/add`, { user_ids: [userId('karim'), userId('jahid')] });
+  await admin.post(`/teams/${ctg}`, { name: 'টিম চট্টগ্রাম', leader_id: userId('tania') });
+  await admin.post(`/teams/${ctg}/add`, { user_ids: [userId('nadia')] });
+  const team = (u) => dbm.get().prepare('SELECT team_id FROM users WHERE username = ?').get(u).team_id;
+  ok(team('rakib') === dhaka && team('karim') === dhaka && team('jahid') === dhaka, 'ঢাকা টিমে লিডার আর ২ জন এজেন্ট');
+  ok(team('nadia') === ctg && team('tania') === ctg, 'চট্টগ্রাম টিম ঠিক আছে');
+  await admin.post(`/users/${userId('sumi')}`, { name: 'সুমি', role: 'supervisor', team_id: dhaka });
+  ok(team('sumi') === null, 'মাদার প্যানেলের রোল কোনো টিমে থাকে না');
+
+  console.log('এজেন্ট আর টিম লিডারের প্যানেল');
+  const karim = client();
+  await karim.login('karim', 'karim-pass-1');
+  await karim.post('/password', { current: 'karim-pass-1', next: 'karim-pass-2', confirm: 'karim-pass-2' });
+  r = await karim.get('/');
+  ok(r.text.includes('এজেন্ট প্যানেল') && r.text.includes('আমাকে দেওয়া মিসড কল'), 'এজেন্ট নিজের প্যানেল দেখে');
+  ok(!r.text.includes('href="/users"'), 'এজেন্টের মেনুতে ইউজার তালিকা নেই');
+  ok((await karim.get('/users')).status === 403, 'এজেন্ট ইউজার তালিকা খুলতে পারে না');
+  ok((await karim.get('/teams')).status === 403, 'এজেন্ট টিম পেজ খুলতে পারে না');
+  ok((await karim.get('/audit')).status === 403, 'এজেন্ট অডিট লগ দেখতে পারে না');
+  ok((await karim.get(`/users/${userId('jahid')}`)).status === 403, 'এজেন্ট অন্য এজেন্টের প্রোফাইল দেখতে পারে না');
+  ok((await karim.post(`/users/${userId('jahid')}/active`)).status === 403, 'এজেন্ট কাউকে বন্ধ করতে পারে না');
+
+  const rakib = client();
+  await rakib.login('rakib', 'rakib-pass-1');
+  await rakib.post('/password', { current: 'rakib-pass-1', next: 'rakib-pass-2', confirm: 'rakib-pass-2' });
+  r = await rakib.get('/team');
+  ok(r.status === 200 && r.text.includes('করিম') && r.text.includes('জাহিদ'), 'টিম লিডার নিজের টিমের এজেন্টদের দেখেন');
+  ok(!r.text.includes('নাদিয়া'), 'টিম লিডার অন্য টিমের এজেন্ট দেখেন না');
+  r = await rakib.get('/');
+  ok(r.text.includes('আমার টিম (২ জন)'), 'টিম লিডারের ড্যাশবোর্ডে টিমের সদস্য');
+  ok((await rakib.get(`/users/${userId('karim')}`)).status === 200, 'টিম লিডার নিজের টিমের এজেন্টের প্রোফাইল দেখেন');
+  ok((await rakib.get(`/users/${userId('nadia')}`)).status === 403, 'টিম লিডার অন্য টিমের এজেন্টের প্রোফাইল দেখেন না');
+  ok((await rakib.post(`/users/${userId('karim')}/reset-password`)).status === 403, 'টিম লিডার পাসওয়ার্ড রিসেট করতে পারেন না');
+
+  console.log('সুপারভাইজার আর মডারেটর');
+  const sumi = client();
+  await sumi.login('sumi', 'sumi-pass-1');
+  await sumi.post('/password', { current: 'sumi-pass-1', next: 'sumi-pass-2', confirm: 'sumi-pass-2' });
+  r = await sumi.get('/users');
+  ok(r.status === 200 && r.text.includes('নাদিয়া') && r.text.includes('করিম'), 'সুপারভাইজার সব এজেন্ট দেখেন');
+  ok(!r.text.includes('/users/new'), 'সুপারভাইজার নতুন ইউজার বানাতে পারেন না');
+  ok((await sumi.post('/users', { name: 'X', username: 'sx', role: 'agent', password: 'xxxxxxxx1' })).status === 403, 'সুপারভাইজারের ইউজার তৈরির রিকোয়েস্ট আটকায়');
+  ok((await sumi.get('/roles')).status === 403, 'সুপারভাইজার রোলের অনুমতি বদলাতে পারেন না');
+  ok((await sumi.post(`/teams/${dhaka}/remove`, { user_id: userId('karim') })).status === 403, 'সুপারভাইজার টিম বদলাতে পারেন না');
+  ok((await sumi.get('/teams')).status === 200, 'সুপারভাইজার টিম দেখতে পারেন');
+
+  console.log('আলাদা অনুমতি');
+  r = await admin.get(`/users/${userId('karim')}`);
+  ok(r.text.includes('name="p_users.manage"') && r.text.includes('এর আলাদা অনুমতি'), 'এজেন্টের পেজে আলাদা অনুমতির ঘর');
+  await admin.post(`/users/${userId('karim')}/permissions`, { 'p_sms.request': '0', 'p_customers.full_number': '0' });
+  let k = dbm.get().prepare('SELECT * FROM users WHERE username = ?').get('karim');
+  ok(!auth.can(k, 'sms.request') && !auth.can(k, 'customers.full_number'), 'অ্যাডমিন একজন এজেন্টের SMS রিকোয়েস্ট আর পুরো নাম্বার দেখা বন্ধ করলেন');
+  const j = dbm.get().prepare('SELECT * FROM users WHERE username = ?').get('jahid');
+  ok(auth.can(j, 'sms.request'), 'অন্য এজেন্টের অনুমতি আগের মতোই');
+  await admin.post(`/users/${userId('karim')}/permissions`, { 'p_sms.request': 'd', 'p_customers.full_number': '0' });
+  k = dbm.get().prepare('SELECT * FROM users WHERE username = ?').get('karim');
+  ok(auth.can(k, 'sms.request'), '"রোল অনুযায়ী" দিলে আবার রোলের নিয়ম চলে');
+
+  // মডারেটরকে users.manage দিলে সে শুধু নিচের রোল চালাতে পারবে, আর নিজের নেই এমন অনুমতি দিতে পারবে না
+  await admin.post(`/users/${userId('mina')}/permissions`, { 'p_users.manage': '1' });
+  const mina = client();
+  await mina.login('mina', 'mina-pass-1');
+  await mina.post('/password', { current: 'mina-pass-1', next: 'mina-pass-2', confirm: 'mina-pass-2' });
+  r = await mina.post(`/users/${userId('jahid')}/permissions`, { 'p_teams.manage': '1', 'p_customers.edit': '1' });
+  const jj = dbm.get().prepare('SELECT * FROM users WHERE username = ?').get('jahid');
+  ok(!auth.can(jj, 'teams.manage'), 'নিজের নেই এমন অনুমতি অন্যকে দেওয়া যায় না');
+  ok(auth.can(jj, 'customers.edit'), 'নিজের আছে এমন অনুমতি দেওয়া যায়');
+  ok((await mina.post(`/users/${userId('sumi')}/active`)).status === 403, 'নিজের চেয়ে উপরের রোলের কাউকে বন্ধ করা যায় না');
+
+  console.log('রোলের অনুমতি (সুপার অ্যাডমিন)');
+  r = await boss.get('/roles');
+  ok(r.status === 200 && r.text.includes('agent__sms.request'), 'সুপার অ্যাডমিন রোল-অনুমতির টেবিল দেখেন');
+  const form = {};
+  for (const role of ['admin', 'supervisor', 'moderator', 'team_leader', 'agent']) {
+    for (const p of require('../src/roles').PERMISSIONS) if (auth.roleDefault(role, p.key)) form[`${role}__${p.key}`] = '1';
+  }
+  form['supervisor__audit.view'] = '1';
+  await boss.post('/roles', form);
+  ok(auth.roleDefault('supervisor', 'audit.view'), 'সুপারভাইজারকে অডিট লগ দেখার অনুমতি দেওয়া হলো');
+  ok((await sumi.get('/audit')).status === 200, 'অনুমতি পাওয়ার সাথে সাথে সুপারভাইজার অডিট লগ দেখেন');
+  await boss.post('/roles/reset');
+  ok(!auth.roleDefault('supervisor', 'audit.view'), 'শুরুর মানে ফেরত নেওয়া যায়');
+
+  console.log('অ্যাকাউন্ট বন্ধ ও পাসওয়ার্ড রিসেট');
+  await admin.post(`/users/${userId('jahid')}/active`);
+  const jahid = client();
+  r = await follow(jahid, await jahid.login('jahid', 'jahid-pass-1'));
+  ok(!r.text.includes('এজেন্ট প্যানেল'), 'বন্ধ অ্যাকাউন্টে লগইন হয় না');
+  await admin.post(`/users/${userId('karim')}/active`);
+  r = await karim.get('/');
+  ok(r.location === '/login', 'বন্ধ করার সাথে সাথে চালু সেশন থেকেও বের করে দেয়');
+  await admin.post(`/users/${userId('karim')}/active`);
+  r = await follow(admin, await admin.post(`/users/${userId('rakib')}/reset-password`));
+  const temp = (r.text.match(/অস্থায়ী পাসওয়ার্ড: ([A-Za-z0-9]{10})/) || [])[1];
+  ok(temp, 'রিসেটে নতুন অস্থায়ী পাসওয়ার্ড দেখায়');
+  ok((await rakib.get('/team')).location === '/login', 'রিসেটের পরে পুরনো সেশন বাতিল');
+  r = await rakib.login('rakib', temp);
+  ok((await rakib.get('/')).location === '/password', 'অস্থায়ী পাসওয়ার্ডে ঢুকলে আবার পাসওয়ার্ড বদলাতে হয়');
+
+  console.log('সুরক্ষা');
+  r = await follow(boss, await boss.post(`/users/${userId('boss')}/active`));
+  ok(r.text.includes('নিজের অ্যাকাউন্ট নিজে বন্ধ করা যায় না'), 'নিজেকে বন্ধ করা যায় না');
+  r = await follow(boss, await boss.post(`/users/${userId('boss')}`, { name: 'বস', role: 'admin' }));
+  ok(r.text.includes('নিজের রোল নিজে বদলানো যায় না'), 'নিজের রোল নিজে বদলানো যায় না');
+  const res403 = await fetch(`${base}/teams`, { method: 'POST', headers: { origin: 'http://evil.example', 'content-type': 'application/x-www-form-urlencoded' }, body: 'name=x', redirect: 'manual' });
+  ok(res403.status === 403, 'অন্য সাইট থেকে ফর্ম জমা আটকায়');
+  r = await boss.post('/users', { name: '<script>alert(1)</script>', username: 'xss1', role: 'agent', password: 'xxxxxxxx1' });
+  r = await boss.get('/users');
+  ok(!r.text.includes('<script>alert(1)</script>') && r.text.includes('&lt;script&gt;'), 'নামে HTML দিলে তা চলে না, লেখা হিসেবে দেখায়');
+  const brute = client();
+  for (let i = 0; i < 5; i++) await brute.login('mina', 'nope-nope');
+  r = await follow(brute, await brute.login('mina', 'mina-pass-2'));
+  ok(r.text.includes('১৫ মিনিট পরে'), '৫ বার ভুলের পরে ১৫ মিনিট লগইন বন্ধ');
+
+  console.log('অডিট লগ');
+  r = await boss.get('/audit');
+  ok(r.text.includes('ইউজার তৈরি') && r.text.includes('টিমে সদস্য যোগ') && r.text.includes('অনুমতি বদল') && r.text.includes('অ্যাকাউন্ট বন্ধ'), 'সব গুরুত্বপূর্ণ কাজ অডিট লগে আছে');
+  r = await boss.get('/audit?q=' + encodeURIComponent('পাসওয়ার্ড রিসেট'));
+  ok(r.text.includes('রাকিব') && !r.text.includes('টিমে সদস্য যোগ'), 'অডিট লগে খোঁজা যায়');
+
+  console.log('টিম মুছে ফেলা');
+  await admin.post(`/teams/${ctg}/delete`);
+  ok(team('nadia') === null && team('tania') === null, 'টিম মুছলে সদস্যরা টিমছাড়া হয়, অ্যাকাউন্ট থাকে');
+  r = await admin.get('/');
+  ok(r.text.includes('কোনো টিমে নেই'), 'টিমছাড়া এজেন্ট থাকলে ড্যাশবোর্ডে সতর্কবার্তা');
+
+  console.log('সেশন রিস্টার্টেও থাকে');
+  ok(dbm.get().prepare('SELECT COUNT(*) c FROM sessions').get().c > 0, 'সেশন ডেটাবেসে রাখা');
+
+  server.close();
+  console.log(`\nসব ${pass}টি টেস্ট পাস ✔`);
+  process.exit(0);
+}
+
+main().catch((e) => {
+  console.error('\n✗ টেস্ট ব্যর্থ:', e.message);
+  console.error(e.stack);
+  process.exit(1);
+});
