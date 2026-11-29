@@ -7,7 +7,9 @@ const dbm = require('./db');
 const auth = require('./auth');
 const time = require('./time');
 const { ROLES, ROLE, PERMISSIONS, DEFAULTS, roleLabel, rank } = require('./roles');
-const { esc, bn, icon, stat, initials, layout, rolePill, pageHead, field, options } = require('./views');
+const path = require('path');
+const secret = require('./secret');
+const { esc, bn, icon, stat, initials, layout, rolePill, pageHead, field, options, callButton } = require('./views');
 
 const AGENT_ROLES = ['team_leader', 'agent'];
 const USERNAME_RE = /^[a-zA-Z0-9._-]{3,40}$/;
@@ -18,6 +20,8 @@ function createApp() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.urlencoded({ extended: false, limit: '200kb' }));
+  app.use('/api', express.json({ limit: '50kb' }));
+  app.use('/static', express.static(path.join(__dirname, '..', 'public'), { maxAge: '1h', index: false }));
   app.use((req, res, next) => {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -28,7 +32,7 @@ function createApp() {
     session({
       store: new auth.SqliteStore(),
       name: 'crm.sid',
-      secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
+      secret: process.env.SESSION_SECRET || secret.derived('session') || crypto.randomBytes(32).toString('hex'),
       resave: false,
       saveUninitialized: false,
       rolling: true,
@@ -38,7 +42,7 @@ function createApp() {
 
   // অন্য সাইট থেকে ফর্ম জমা ঠেকানো
   app.use((req, res, next) => {
-    if (req.method === 'POST' && req.headers.origin) {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.headers.origin) {
       try {
         if (new URL(req.headers.origin).host !== req.headers.host) return res.status(403).send('Forbidden');
       } catch {
@@ -77,14 +81,15 @@ function createApp() {
     const n = [{ href: '/', label: 'ড্যাশবোর্ড', icon: 'dashboard', on: active === 'dash' }];
     if (u.panel === 'agent') {
       n.push({ section: 'আমার কাজ' });
-      n.push({ label: 'আমার কল', icon: 'phone', soon: true });
+      n.push({ href: '/calls', label: 'আমার কল', icon: 'phone', on: active === 'calls' });
       n.push({ label: 'আমার মিসড কল', icon: 'phoneMissed', soon: true });
       n.push({ label: 'কাস্টমার', icon: 'contact', soon: true });
       n.push({ label: 'ফলো-আপ', icon: 'clock', soon: true });
       if (can(req, 'team.view') && u.team_id) n.push({ href: '/team', label: 'আমার টিম', icon: 'team', on: active === 'team' });
     } else {
       n.push({ section: 'কল সেন্টার' });
-      n.push({ label: 'কল ও মিসড কল', icon: 'phoneMissed', soon: true });
+      if (can(req, 'calls.view_all') || can(req, 'calls.view_team') || can(req, 'calls.make')) n.push({ href: '/calls', label: 'কল', icon: 'phone', on: active === 'calls' });
+      n.push({ label: 'মিসড কল', icon: 'phoneMissed', soon: true });
       n.push({ label: 'কাস্টমার', icon: 'contact', soon: true });
       n.push({ label: 'SMS', icon: 'message', soon: true });
       n.push({ label: 'রিপোর্ট', icon: 'bar', soon: true });
@@ -94,6 +99,7 @@ function createApp() {
     if (can(req, 'teams.manage') || (u.panel === 'central' && can(req, 'users.view')))
       admin.push({ href: '/teams', label: 'টিম', icon: 'team', on: active === 'teams' });
     if (u.role === 'super_admin') admin.push({ href: '/roles', label: 'রোল ও অনুমতি', icon: 'shield', on: active === 'roles' });
+    if (u.role === 'super_admin') admin.push({ href: '/settings', label: 'সেটিংস', icon: 'settings', on: active === 'settings' });
     if (can(req, 'audit.view')) admin.push({ href: '/audit', label: 'অডিট লগ', icon: 'list', on: active === 'audit' });
     if (admin.length) n.push({ section: 'ব্যবস্থাপনা' }, ...admin);
     return n;
@@ -103,7 +109,8 @@ function createApp() {
     const fl = req.session.flash;
     delete req.session.flash;
     const nav = req.user && !req.user.must_change_password ? navFor(req, opts.active) : null;
-    res.status(opts.status || 200).send(layout({ title, body, flash: fl, user: req.user, nav }));
+    const phone = !!nav && can(req, 'calls.make');
+    res.status(opts.status || 200).send(layout({ title, body, flash: fl, user: req.user, nav, phone }));
   };
 
   const forbidden = (req, res) =>
@@ -118,10 +125,12 @@ function createApp() {
     const a = attempts.get(key);
     return a && a.until > Date.now();
   }
-  function fail(key) {
+  // একই ইউজারনেমে ৫ বার ভুল হলে ১৫ মিনিট বন্ধ। পুরো অফিস সাধারণত একই IP থেকে আসে,
+  // তাই IP এর সীমা অনেক বেশি — একজনের ভুলে বাকিরা আটকাবে না।
+  function fail(key, limit) {
     const a = attempts.get(key) || { n: 0, until: 0 };
     a.n++;
-    if (a.n >= 5) Object.assign(a, { n: 0, until: Date.now() + 15 * 60 * 1000 });
+    if (a.n >= limit) Object.assign(a, { n: 0, until: Date.now() + 15 * 60 * 1000 });
     attempts.set(key, a);
   }
 
@@ -147,8 +156,8 @@ function createApp() {
     const u = username ? db.prepare('SELECT * FROM users WHERE username = ?').get(username) : null;
     const ok = auth.verifyPassword(req.body.password || '', u ? u.password_hash : auth.DUMMY_HASH) && u;
     if (!ok || !u.active) {
-      fail(ipKey);
-      fail(userKey);
+      fail(ipKey, 50);
+      fail(userKey, 5);
       if (u) dbm.audit(u, 'লগইন ব্যর্থ', u.active ? 'ভুল পাসওয়ার্ড' : 'বন্ধ অ্যাকাউন্ট', req.ip);
       flash(req, 'err', u && ok && !u.active ? 'এই অ্যাকাউন্ট বন্ধ করা আছে' : 'ইউজারনেম বা পাসওয়ার্ড ভুল');
       return res.redirect('/login');
@@ -234,7 +243,7 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
 <td>${activePill(u)}</td><td class="muted nowrap">${u.last_login_at ? esc(u.last_login_at.slice(0, 16)) : 'কখনো না'}</td></tr>`;
       })
       .join('');
-    return `<div class="scroll"><table><tr><th>নাম</th><th>রোল</th>${showTeam ? '<th>টিম</th>' : ''}<th>ফোন</th><th>SIP এক্সটেনশন</th><th>অবস্থা</th><th>শেষ লগইন</th></tr>${trs}</table></div>`;
+    return `<div class="scroll"><table><tr><th>নাম</th><th>রোল</th>${showTeam ? '<th>টিম</th>' : ''}<th>ফোন</th><th>SIP নাম্বার</th><th>অবস্থা</th><th>শেষ লগইন</th></tr>${trs}</table></div>`;
   }
 
   // ---------- ড্যাশবোর্ড ----------
@@ -287,7 +296,7 @@ ${recent}<h2 style="margin-top:8px">${icon('clock')}পরের ধাপে �
     const perms = PERMISSIONS.filter((p) => auth.can(u, p.key));
     const list = perms.length ? `<ul style="margin:0;padding-left:20px">${perms.map((p) => `<li>${esc(p.label)}</li>`).join('')}</ul>` : '<p class="muted">কোনো বিশেষ অনুমতি নেই</p>';
     const body = `${pageHead('আমার প্রোফাইল')}<div class="cols"><div class="card"><div class="row" style="gap:14px;margin-bottom:16px"><div class="avatar">${initials(u.name)}</div><div><h2 style="margin:0">${esc(u.name)}</h2><div class="title-pills">${rolePill(u.role, u.roleLabel)}</div></div></div>
-<table><tr><th>ইউজারনেম</th><td>${esc(u.username)}</td></tr><tr><th>টিম</th><td>${esc(teamName(u.team_id)) || '—'}</td></tr><tr><th>ফোন</th><td>${esc(u.phone) || '—'}</td></tr><tr><th>SIP এক্সটেনশন</th><td>${esc(u.sip_extension) || '—'}</td></tr></table></div>
+<table><tr><th>ইউজারনেম</th><td>${esc(u.username)}</td></tr><tr><th>টিম</th><td>${esc(teamName(u.team_id)) || '—'}</td></tr><tr><th>ফোন</th><td>${esc(u.phone) || '—'}</td></tr><tr><th>SIP নাম্বার</th><td>${esc(u.sip_extension) || '—'}</td></tr></table></div>
 ${passwordForm(false)}</div><div class="card"><h2>${icon('shield')}আমি যা যা করতে পারি</h2>${list}</div>`;
     render(req, res, 'প্রোফাইল', body);
   });
@@ -349,7 +358,10 @@ ${isNew ? field('ইউজারনেম', '<input type="text" name="username" 
 ${field('রোল', roleSelect, self ? 'নিজের রোল নিজে বদলানো যায় না' : 'আপনি শুধু নিজের চেয়ে নিচের রোল দিতে পারবেন')}
 ${field('টিম', `<select name="team_id">${options(teamOpts, u ? u.team_id : '')}</select>`, 'শুধু টিম লিডার আর এজেন্টের জন্য')}
 ${field('ফোন নাম্বার', `<input type="text" name="phone" value="${esc(u ? u.phone : '')}" maxlength="20" inputmode="tel">`, 'এজেন্টের অফিসিয়াল নাম্বার')}
-${field('SIP এক্সটেনশন', `<input type="text" name="sip_extension" value="${esc(u ? u.sip_extension : '')}" maxlength="20">`, 'ধাপ ৪ এ প্যানেল থেকে কল দেওয়ার জন্য লাগবে, এখন খালি রাখা যায়')}
+${field('SIP নাম্বার / ইউজারনেম', `<input type="text" name="sip_extension" value="${esc(u ? u.sip_extension : '')}" maxlength="40" autocomplete="off">`, 'এজেন্টের নিজের SIP নাম্বার — এটা দিয়েই প্যানেলের ফোন থেকে কল যাবে')}
+${field('SIP পাসওয়ার্ড', `<input type="password" name="sip_password" autocomplete="new-password" placeholder="${u && u.sip_password_enc ? '•••••••• (রাখা আছে — বদলাতে নতুনটা লিখুন)' : 'দেওয়া নেই'}">`, 'এনক্রিপ্ট করে রাখা হয়, কেউ দেখতে পাবে না')}
+${field('SIP Auth ID (ঐচ্ছিক)', `<input type="text" name="sip_auth_id" value="${esc(u ? u.sip_auth_id : '')}" maxlength="60" autocomplete="off">`, 'SIP কোম্পানি আলাদা Auth ID দিলে, না হলে খালি রাখুন')}
+${u && u.sip_password_enc ? `<label class="f toggle-field"><span class="switch"><input type="checkbox" name="sip_clear" value="1"> SIP পাসওয়ার্ড মুছে ফেলুন</span></label>` : ''}
 ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="password" autocomplete="off" placeholder="খালি রাখলে নিজে থেকে তৈরি হবে">', 'প্রথম লগইনে ইউজারকে নিজের পাসওয়ার্ড বদলাতে হবে') : ''}
 </div>`;
   }
@@ -359,7 +371,10 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     const name = String(req.body.name || '').trim().slice(0, 80);
     const role = String(req.body.role || '');
     const phone = String(req.body.phone || '').trim().slice(0, 20);
-    const ext = String(req.body.sip_extension || '').trim().slice(0, 20);
+    const ext = String(req.body.sip_extension || '').trim().slice(0, 40);
+    const authId = String(req.body.sip_auth_id || '').trim().slice(0, 60);
+    const sipPassword = String(req.body.sip_password || '');
+    const sipClear = req.body.sip_clear === '1';
     let teamId = req.body.team_id ? Number(req.body.team_id) : null;
     if (!name) return { error: 'নাম দিতে হবে' };
     if (!ROLE[role]) return { error: 'রোল বেছে নিন' };
@@ -370,9 +385,11 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     if (teamId && !db.prepare('SELECT 1 FROM teams WHERE id = ?').get(teamId)) return { error: 'টিম পাওয়া যায়নি' };
     if (ext) {
       const clash = db.prepare('SELECT name FROM users WHERE sip_extension = ? AND id != ?').get(ext, target ? target.id : 0);
-      if (clash) return { error: `এই SIP এক্সটেনশন আগে থেকেই ${clash.name} এর` };
+      if (clash) return { error: `এই SIP নাম্বার আগে থেকেই ${clash.name} এর` };
     }
-    return { name, role, phone, ext, teamId };
+    if (sipPassword && !secret.available()) return { error: 'SIP পাসওয়ার্ড রাখা যায়নি — সার্ভারের data ফোল্ডারে লেখার অনুমতি দেখুন' };
+    if (sipPassword.length > 200) return { error: 'SIP পাসওয়ার্ড খুব লম্বা' };
+    return { name, role, phone, ext, teamId, authId, sipPassword, sipClear };
   }
 
   app.get('/users/new', (req, res) => {
@@ -397,10 +414,10 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     }
     const info = db
       .prepare(
-        `INSERT INTO users (username, name, password_hash, role, team_id, phone, sip_extension, must_change_password, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        `INSERT INTO users (username, name, password_hash, role, team_id, phone, sip_extension, sip_auth_id, sip_password_enc, must_change_password, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
       )
-      .run(username, f.name, auth.hashPassword(password), f.role, f.teamId, f.phone, f.ext, req.user.id, time.now());
+      .run(username, f.name, auth.hashPassword(password), f.role, f.teamId, f.phone, f.ext, f.authId, f.sipPassword ? secret.encrypt(f.sipPassword) : '', req.user.id, time.now());
     audit(req, 'ইউজার তৈরি', `${f.name} (${username}) — ${roleLabel(f.role)}`);
     flash(req, 'ok', `${f.name} এর অ্যাকাউন্ট তৈরি হয়েছে। ইউজারনেম: ${username}${generated ? `, অস্থায়ী পাসওয়ার্ড: ${password} (এখনই লিখে রাখুন, আর দেখা যাবে না)` : ''}`);
     res.redirect(`/users/${info.lastInsertRowid}`);
@@ -424,7 +441,7 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     const head = `<a href="/users" class="crumb">${icon('back')}ইউজার ও এজেন্ট</a>
 <div class="page-head"><div class="avatar">${initials(t.name)}</div><div><h1>${esc(t.name)}</h1><div class="title-pills">${rolePill(t.role, roleLabel(t.role))}${activePill(t)}${t.team_id ? `<span class="pill gray">${esc(teamName(t.team_id))}</span>` : ''}</div></div></div>`;
     if (!manage) {
-      const body = `${head}<div class="card"><table><tr><th>ইউজারনেম</th><td>${esc(t.username)}</td></tr><tr><th>ফোন</th><td>${esc(t.phone) || '—'}</td></tr><tr><th>SIP এক্সটেনশন</th><td>${esc(t.sip_extension) || '—'}</td></tr><tr><th>শেষ লগইন</th><td>${esc(t.last_login_at || 'কখনো না')}</td></tr></table></div>`;
+      const body = `${head}<div class="card"><table><tr><th>ইউজারনেম</th><td>${esc(t.username)}</td></tr><tr><th>ফোন</th><td>${esc(t.phone) || '—'}</td></tr><tr><th>SIP নাম্বার</th><td>${esc(t.sip_extension) || '—'}</td></tr><tr><th>শেষ লগইন</th><td>${esc(t.last_login_at || 'কখনো না')}</td></tr></table></div>`;
       return render(req, res, t.name, body, { active: 'users' });
     }
     const info = `<form method="post" action="/users/${t.id}" class="card setting-card"><h2><span class="ic-box">${icon('contact')}</span>তথ্য</h2>${userForm(req, t, false)}<button class="btn">${icon('check')}সেভ করুন</button></form>`;
@@ -447,9 +464,11 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
       return res.redirect(`/users/${t.id}`);
     }
     const roleChanged = f.role !== t.role;
-    db.prepare('UPDATE users SET name = ?, role = ?, team_id = ?, phone = ?, sip_extension = ?, session_version = session_version + ? WHERE id = ?').run(
-      f.name, f.role, f.teamId, f.phone, f.ext, roleChanged ? 1 : 0, t.id
+    db.prepare('UPDATE users SET name = ?, role = ?, team_id = ?, phone = ?, sip_extension = ?, sip_auth_id = ?, session_version = session_version + ? WHERE id = ?').run(
+      f.name, f.role, f.teamId, f.phone, f.ext, f.authId, roleChanged ? 1 : 0, t.id
     );
+    if (f.sipPassword) db.prepare('UPDATE users SET sip_password_enc = ? WHERE id = ?').run(secret.encrypt(f.sipPassword), t.id);
+    else if (f.sipClear) db.prepare("UPDATE users SET sip_password_enc = '' WHERE id = ?").run(t.id);
     // টিম লিডার আর টিম লিডার না থাকলে বা অন্য টিমে গেলে, আগের টিমের লিডার পদ খালি
     if (t.role === 'team_leader' && (f.role !== 'team_leader' || f.teamId !== t.team_id)) {
       db.prepare('UPDATE teams SET leader_id = NULL WHERE leader_id = ?').run(t.id);
@@ -459,7 +478,9 @@ ${isNew ? field('পাসওয়ার্ড', '<input type="text" name="pass
     if (roleChanged) changes.push(`রোল: ${roleLabel(t.role)} → ${roleLabel(f.role)}`);
     if ((f.teamId || null) !== (t.team_id || null)) changes.push(`টিম: ${teamName(t.team_id) || 'নেই'} → ${teamName(f.teamId) || 'নেই'}`);
     if (f.phone !== t.phone) changes.push('ফোন বদল');
-    if (f.ext !== t.sip_extension) changes.push(`SIP: ${f.ext || 'নেই'}`);
+    if (f.ext !== t.sip_extension) changes.push(`SIP নাম্বার: ${f.ext || 'নেই'}`);
+    if (f.sipPassword) changes.push('SIP পাসওয়ার্ড বদল');
+    else if (f.sipClear) changes.push('SIP পাসওয়ার্ড মুছে ফেলা');
     if (changes.length) audit(req, 'ইউজার বদল', `${f.name}: ${changes.join(', ')}`);
     flash(req, 'ok', 'সেভ হয়েছে');
     res.redirect(`/users/${t.id}`);
@@ -738,6 +759,194 @@ ${manageCards}<div class="card flush"><div class="card-head"><h2>${icon('team')}
     res.redirect('/roles');
   });
 
+  // ---------- সেটিংস: SIP সার্ভার (শুধু সুপার অ্যাডমিন) ----------
+  const SIP_SETTINGS = [
+    { key: 'sip_wss_url', label: 'WebSocket (WSS) ঠিকানা', help: 'যেমন wss://sip.example.com:8089/ws — SIP কোম্পানি দিলে সেটা, না হলে আমাদের সার্ভারের ব্রিজের ঠিকানা', ph: 'wss://' },
+    { key: 'sip_domain', label: 'SIP ডোমেইন / সার্ভার', help: 'যেমন sip.example.com বা সার্ভারের IP', ph: 'sip.example.com' },
+    { key: 'sip_dial_prefix', label: 'বাইরে কল দিতে আগে যা লাগবে (ঐচ্ছিক)', help: 'যেমন 9 বা 88 — না লাগলে খালি রাখুন', ph: '' },
+    { key: 'sip_stun', label: 'STUN সার্ভার (ঐচ্ছিক)', help: 'কমা দিয়ে একাধিক। যেমন stun:stun.l.google.com:19302', ph: 'stun:' },
+    { key: 'sip_turn_url', label: 'TURN সার্ভার (ঐচ্ছিক)', help: 'অফিসের নেটওয়ার্কে কথা এক দিকে শোনা গেলে লাগে', ph: 'turn:' },
+    { key: 'sip_turn_user', label: 'TURN ইউজারনেম', help: '', ph: '' },
+  ];
+  const wssOk = (v) => !v || /^wss?:\/\/[^\s]+$/i.test(v);
+
+  app.get('/settings', superOnly, (req, res) => {
+    const fields = SIP_SETTINGS.map((f) => field(f.label, `<input type="text" name="${f.key}" value="${esc(dbm.setting(f.key))}" placeholder="${esc(f.ph)}" autocomplete="off">`, f.help)).join('');
+    const turnPw = field('TURN পাসওয়ার্ড', `<input type="password" name="sip_turn_password" autocomplete="new-password" placeholder="${dbm.setting('sip_turn_password_enc') ? '•••••••• (রাখা আছে)' : 'দেওয়া নেই'}">`);
+    const withSip = db.prepare("SELECT COUNT(*) c FROM users WHERE active = 1 AND sip_extension != '' AND sip_password_enc != ''").get().c;
+    const agents = db.prepare("SELECT COUNT(*) c FROM users WHERE active = 1 AND role IN ('agent','team_leader')").get().c;
+    const warn = secret.available() ? '' : '<div class="warn">গোপন চাবির ফাইল (data/secret.key) তৈরি করা যায়নি — data ফোল্ডারে লেখার অনুমতি দেখুন।</div>';
+    const mother = `<div class="form-grid">
+${field('মাদার SIP নাম্বার / ইউজারনেম', `<input type="text" name="mother_sip_user" value="${esc(dbm.setting('mother_sip_user'))}" autocomplete="off">`, 'মাদার প্যানেলের নিজস্ব নাম্বার — গণহারে কল/ব্রডকাস্ট এখান থেকে যাবে')}
+${field('মাদার SIP পাসওয়ার্ড', `<input type="password" name="mother_sip_password" autocomplete="new-password" placeholder="${dbm.setting('mother_sip_password_enc') ? '•••••••• (রাখা আছে — বদলাতে নতুনটা লিখুন)' : 'দেওয়া নেই'}">`, 'এনক্রিপ্ট করে রাখা হয়')}
+${field('মাদার SIP Auth ID (ঐচ্ছিক)', `<input type="text" name="mother_sip_auth_id" value="${esc(dbm.setting('mother_sip_auth_id'))}" autocomplete="off">`)}
+</div>`;
+    const body = `${pageHead('সেটিংস', 'প্যানেলের ফোনের জন্য SIP সার্ভার')}${warn}
+<form method="post" action="/settings" class="card setting-card"><h2><span class="ic-box">${icon('phone')}</span>SIP সার্ভার</h2>
+<p class="help">সব এজেন্টের জন্য একই। প্রত্যেক এজেন্টের নিজের SIP নাম্বার আর পাসওয়ার্ড তার প্রোফাইলে (ইউজার ও এজেন্ট → এজেন্টের নাম) দিন।</p>
+<div class="form-grid">${fields}${turnPw}</div>
+<h2 style="margin-top:10px"><span class="ic-box">${icon('building')}</span>মাদার নাম্বার</h2>
+<p class="help">মাদার প্যানেলের কারো নিজের SIP না থাকলে তাঁর প্যানেলের ফোন এই নাম্বার দিয়ে চলবে। পরের ধাপে কল ব্রডকাস্টও এখান থেকে যাবে।</p>
+${mother}<button class="btn">${icon('check')}সেভ করুন</button></form>
+<div class="status-line">${icon('users')}<div>SIP নাম্বার আর পাসওয়ার্ড দেওয়া আছে: <b>${bn(withSip)}</b> জন (চালু এজেন্ট ও টিম লিডার ${bn(agents)} জন)</div></div>`;
+    render(req, res, 'সেটিংস', body, { active: 'settings' });
+  });
+
+  app.post('/settings', superOnly, (req, res) => {
+    const vals = Object.fromEntries(SIP_SETTINGS.map((f) => [f.key, String(req.body[f.key] || '').trim().slice(0, 300)]));
+    if (!wssOk(vals.sip_wss_url)) {
+      flash(req, 'err', 'WebSocket ঠিকানা wss:// দিয়ে শুরু হতে হবে');
+      return res.redirect('/settings');
+    }
+    vals.sip_domain = vals.sip_domain.replace(/^sips?:/i, '').replace(/\/.*$/, '');
+    for (const [k, v] of Object.entries(vals)) dbm.setSetting(k, v);
+    for (const k of ['mother_sip_user', 'mother_sip_auth_id']) dbm.setSetting(k, String(req.body[k] || '').trim().slice(0, 60));
+    for (const [field, keyName] of [['sip_turn_password', 'sip_turn_password_enc'], ['mother_sip_password', 'mother_sip_password_enc']]) {
+      const v = String(req.body[field] || '');
+      if (!v) continue;
+      if (!secret.available()) {
+        flash(req, 'err', 'পাসওয়ার্ড রাখা যায়নি — data ফোল্ডারে লেখার অনুমতি দেখুন');
+        return res.redirect('/settings');
+      }
+      dbm.setSetting(keyName, secret.encrypt(v.slice(0, 200)));
+    }
+    audit(req, 'SIP সেটিংস বদল', `সার্ভার: ${vals.sip_domain || 'নেই'}`);
+    flash(req, 'ok', 'সেভ হয়েছে');
+    res.redirect('/settings');
+  });
+
+  // ---------- ফোনের API ----------
+  const apiNeed = (perm) => (req, res, next) => (can(req, perm) ? next() : res.status(403).json({ error: 'forbidden' }));
+
+  app.get('/api/softphone/config', apiNeed('calls.make'), (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const u = req.user;
+    const wss = dbm.setting('sip_wss_url');
+    const domain = dbm.setting('sip_domain');
+    let sipUser = u.sip_extension;
+    let authId = u.sip_auth_id || '';
+    let password = secret.decrypt(u.sip_password_enc);
+    let line = 'own';
+    // মাদার প্যানেলের কারো নিজের SIP না থাকলে মাদার নাম্বার
+    if ((!sipUser || !password) && u.panel === 'central' && dbm.setting('mother_sip_user')) {
+      sipUser = dbm.setting('mother_sip_user');
+      authId = dbm.setting('mother_sip_auth_id');
+      password = secret.decrypt(dbm.setting('mother_sip_password_enc'));
+      line = 'mother';
+    }
+    let reason = '';
+    if (!wss || !domain) reason = 'SIP সার্ভারের সেটিংস এখনো দেওয়া হয়নি (সুপার অ্যাডমিন → সেটিংস)।';
+    else if (!sipUser || !password) reason = 'আপনার SIP নাম্বার বা পাসওয়ার্ড এখনো সেট করা হয়নি। অ্যাডমিনকে বলুন।';
+    const stun = dbm.setting('sip_stun').split(',').map((x) => x.trim()).filter(Boolean);
+    const turnUrl = dbm.setting('sip_turn_url');
+    const turn = turnUrl ? { urls: turnUrl, username: dbm.setting('sip_turn_user'), credential: secret.decrypt(dbm.setting('sip_turn_password_enc')) } : null;
+    if (reason) return res.json({ ready: false, reason });
+    res.json({ ready: true, line, wss, domain, user: sipUser, authId, password, displayName: line === 'mother' ? 'মাদার নাম্বার' : u.name, prefix: dbm.setting('sip_dial_prefix'), stun, turn });
+  });
+
+  const CALL_STATUSES = ['answered', 'missed', 'no_answer', 'busy', 'cancelled', 'rejected', 'failed'];
+  const cleanNumber = (n) => String(n || '').replace(/[^\d*#+]/g, '').slice(0, 30);
+
+  app.post('/api/calls', apiNeed('calls.make'), (req, res) => {
+    const direction = req.body && req.body.direction === 'in' ? 'in' : 'out';
+    const number = cleanNumber(req.body && req.body.number);
+    if (!number) return res.status(400).json({ error: 'number' });
+    const info = db.prepare('INSERT INTO call_log (user_id, direction, number, started_at) VALUES (?, ?, ?, ?)').run(req.user.id, direction, number, time.now());
+    res.json({ id: info.lastInsertRowid });
+  });
+
+  app.patch('/api/calls/:id', apiNeed('calls.make'), (req, res) => {
+    const c = db.prepare('SELECT * FROM call_log WHERE id = ? AND user_id = ?').get(Number(req.params.id), req.user.id);
+    if (!c) return res.status(404).json({ error: 'not found' });
+    const ev = req.body && req.body.event;
+    if (ev === 'answered' && !c.answered_at && !c.ended_at) {
+      db.prepare("UPDATE call_log SET answered_at = ?, status = 'talking' WHERE id = ?").run(time.now(), c.id);
+    } else if (ev === 'ended' && !c.ended_at) {
+      const now = time.now();
+      let st = CALL_STATUSES.includes(req.body.status) ? req.body.status : 'failed';
+      if (c.answered_at) st = 'answered';
+      const dur = c.answered_at ? Math.max(0, Math.round((time.parse(now) - time.parse(c.answered_at)) / 1000)) : 0;
+      db.prepare('UPDATE call_log SET ended_at = ?, status = ?, cause = ?, duration = ? WHERE id = ?').run(now, st, String(req.body.cause || '').slice(0, 80) || null, dur, c.id);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/calls/recent', apiNeed('calls.make'), (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const calls = db.prepare('SELECT id, direction, number, status, started_at, duration FROM call_log WHERE user_id = ? ORDER BY id DESC LIMIT 8').all(req.user.id);
+    res.json({ calls });
+  });
+
+  // ---------- কলের তালিকা ----------
+  const CALL_LABEL = { answered: ['কথা হয়েছে', 'green'], talking: ['কথা চলছে', 'blue'], calling: ['চলছে', 'blue'], missed: ['মিসড', 'red'], no_answer: ['ধরেনি', 'amber'], busy: ['ব্যস্ত', 'amber'], cancelled: ['বাতিল', 'gray'], rejected: ['কেটে দিয়েছে', 'red'], failed: ['হয়নি', 'red'] };
+  const fmtDur = (s) => (s ? `${bn(Math.floor(s / 60))}:${bn(String(s % 60).padStart(2, '0'))}` : '—');
+
+  app.get('/calls', (req, res) => {
+    const u = req.user;
+    let scope = 'own';
+    if (can(req, 'calls.view_all')) scope = 'all';
+    else if (can(req, 'calls.view_team') && u.team_id) scope = 'team';
+    if (scope === 'own' && !can(req, 'calls.make')) return forbidden(req, res);
+    const where = [];
+    const params = [];
+    if (scope === 'own') {
+      where.push('c.user_id = ?');
+      params.push(u.id);
+    } else if (scope === 'team') {
+      where.push('x.team_id = ?');
+      params.push(u.team_id);
+    }
+    const { who = '', dir = '', st = '', q = '', day = '' } = req.query;
+    if (who && scope !== 'own') {
+      where.push('c.user_id = ?');
+      params.push(Number(who));
+    }
+    if (dir === 'in' || dir === 'out') {
+      where.push('c.direction = ?');
+      params.push(dir);
+    }
+    if (st && CALL_LABEL[st]) {
+      where.push('c.status = ?');
+      params.push(st);
+    }
+    if (String(q).trim()) {
+      where.push('c.number LIKE ?');
+      params.push(`%${cleanNumber(q)}%`);
+    }
+    const today = time.now().slice(0, 10);
+    if (day === 'today' || !day) {
+      where.push('c.started_at >= ?');
+      params.push(`${today} 00:00:00`);
+    } else if (day === '7') {
+      where.push('c.started_at >= ?');
+      params.push(time.daysAgo(7));
+    }
+    const sqlWhere = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = db.prepare(`SELECT c.*, x.name AS agent FROM call_log c JOIN users x ON x.id = c.user_id ${sqlWhere} ORDER BY c.id DESC LIMIT 300`).all(...params);
+    const sum = db.prepare(`SELECT COUNT(*) total, SUM(c.status = 'answered') answered, SUM(c.direction = 'out') outgoing, SUM(c.direction = 'in') incoming, SUM(c.duration) talk FROM call_log c JOIN users x ON x.id = c.user_id ${sqlWhere}`).get(...params);
+    const people = scope === 'own' ? [] : db.prepare(`SELECT id, name FROM users WHERE role IN ('agent','team_leader') ${scope === 'team' ? 'AND team_id = ?' : ''} ORDER BY name`).all(...(scope === 'team' ? [u.team_id] : []));
+    const filters = `<form class="filters" method="get" action="/calls">
+<label><span>নাম্বার</span><input type="search" name="q" value="${esc(q)}" placeholder="নাম্বার খুঁজুন"></label>
+${people.length ? `<label><span>এজেন্ট</span><select name="who">${options([['', 'সবাই'], ...people.map((p) => [p.id, p.name])], who)}</select></label>` : ''}
+<label><span>দিক</span><select name="dir">${options([['', 'সব কল'], ['out', 'যাওয়া কল'], ['in', 'আসা কল']], dir)}</select></label>
+<label><span>ফলাফল</span><select name="st">${options([['', 'সব'], ...Object.entries(CALL_LABEL).filter(([k]) => !['talking', 'calling'].includes(k)).map(([k, [l]]) => [k, l])], st)}</select></label>
+<label><span>সময়</span><select name="day">${options([['today', 'আজ'], ['7', 'গত ৭ দিন'], ['all', 'সব সময়']], day || 'today')}</select></label>
+<button class="btn ghost">${icon('search')}দেখান</button></form>`;
+    const table = rows.length
+      ? `<div class="scroll"><table><tr><th>সময়</th>${scope === 'own' ? '' : '<th>এজেন্ট</th>'}<th>নাম্বার</th><th>দিক</th><th>ফলাফল</th><th>কথা</th><th></th></tr>${rows
+          .map((c) => {
+            const [l, tone] = CALL_LABEL[c.status] || [c.status, 'gray'];
+            return `<tr><td class="nowrap muted">${esc(c.started_at.slice(5, 16))}</td>${scope === 'own' ? '' : `<td>${esc(c.agent)}</td>`}<td class="mono"><b>${esc(c.number)}</b></td>
+<td>${c.direction === 'in' ? '<span class="pill green">আসা</span>' : '<span class="pill blue">যাওয়া</span>'}</td><td><span class="pill ${tone}">${l}</span></td><td class="mono">${fmtDur(c.duration)}</td>
+<td style="text-align:right">${can(req, 'calls.make') ? callButton(c.number, 'আবার কল') : ''}</td></tr>`;
+          })
+          .join('')}</table></div>`
+      : '<div class="empty">এই সময়ে কোনো কল নেই</div>';
+    const title = scope === 'own' ? 'আমার কল' : scope === 'team' ? 'টিমের কল' : 'সব কল';
+    const stats = `<div class="grid stats">${stat('phone', bn(sum.total || 0), 'মোট কল')}${stat('arrow', bn(sum.outgoing || 0), 'যাওয়া কল', 'blue')}${stat('back', bn(sum.incoming || 0), 'আসা কল', 'violet')}${stat('check', bn(sum.answered || 0), 'কথা হয়েছে', 'green')}${stat('clock', fmtDur(sum.talk || 0), 'মোট কথার সময়', 'amber')}</div>`;
+    render(req, res, title, `${pageHead(title, 'প্যানেলের ফোন থেকে হওয়া কল। mConnex এর হটলাইনের কল ধাপ ২ এ যোগ হবে।')}${stats}${filters}<div class="card flush">${table}</div>`, { active: 'calls' });
+  });
+
   // ---------- অডিট লগ ----------
   function auditTable(rows) {
     if (!rows.length) return '<div class="empty">এখনো কিছু নেই</div>';
@@ -776,7 +985,6 @@ if (require.main === module) {
   dbm.init();
   const created = auth.bootstrap();
   if (created) console.log('প্রথম সুপার অ্যাডমিন তৈরি হয়েছে — প্রথম লগইনে পাসওয়ার্ড বদলাতে হবে');
-  if (!process.env.SESSION_SECRET) console.warn('সতর্কতা: .env এ SESSION_SECRET নেই — প্রতিবার রিস্টার্টে সবাই লগআউট হবে');
   const port = Number(process.env.PORT) || 3200;
   createApp().listen(port, process.env.HOST || '127.0.0.1', () => console.log(`কল সেন্টার CRM চলছে: http://127.0.0.1:${port}`));
 }

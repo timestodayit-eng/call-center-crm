@@ -43,7 +43,20 @@ function client() {
     const text = await res.text();
     return { status: res.status, location: res.headers.get('location'), text };
   }
+  async function json(method, url, obj) {
+    const headers = { 'content-type': 'application/json' };
+    if (cookie) headers.cookie = cookie;
+    const res = await fetch(base + url, { method, headers, body: obj ? JSON.stringify(obj) : undefined });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data };
+  }
   return {
+    json,
     get: (u) => req('GET', u),
     post: (u, f = {}) => req('POST', u, f),
     async page(u) {
@@ -252,6 +265,8 @@ async function main() {
   for (let i = 0; i < 5; i++) await brute.login('mina', 'nope-nope');
   r = await follow(brute, await brute.login('mina', 'mina-pass-2'));
   ok(r.text.includes('১৫ মিনিট পরে'), '৫ বার ভুলের পরে ১৫ মিনিট লগইন বন্ধ');
+  r = await client().login('BOSS', 'boss-pass-456');
+  ok(r.location === '/', 'একজনের ভুলে একই অফিসের (একই IP) অন্যরা আটকায় না');
 
   console.log('অডিট লগ');
   r = await boss.get('/audit');
@@ -264,6 +279,55 @@ async function main() {
   ok(team('nadia') === null && team('tania') === null, 'টিম মুছলে সদস্যরা টিমছাড়া হয়, অ্যাকাউন্ট থাকে');
   r = await admin.get('/');
   ok(r.text.includes('কোনো টিমে নেই'), 'টিমছাড়া এজেন্ট থাকলে ড্যাশবোর্ডে সতর্কবার্তা');
+
+  console.log('ফোন: SIP সেটিংস ও কলের হিসাব');
+  r = await follow(boss, await boss.post('/settings', { sip_wss_url: 'http://bad', sip_domain: 'x' }));
+  ok(r.text.includes('wss:// দিয়ে শুরু'), 'ভুল WebSocket ঠিকানা নেয় না');
+  await boss.post('/settings', { sip_wss_url: 'wss://sip.example.com:8089/ws', sip_domain: 'sip:sip.example.com', sip_dial_prefix: '', sip_stun: 'stun:stun.l.google.com:19302', mother_sip_user: '900', mother_sip_password: 'mother-secret' });
+  ok(dbm.setting('sip_domain') === 'sip.example.com', 'SIP সেটিংস প্যানেল থেকেই সেভ হয় (.env লাগে না)');
+  ok(dbm.setting('mother_sip_password_enc') && !dbm.setting('mother_sip_password_enc').includes('mother-secret'), 'মাদার SIP পাসওয়ার্ড এনক্রিপ্ট করে রাখা');
+  ok((await admin.get('/settings')).status === 403, 'অ্যাডমিন সার্ভারের SIP সেটিংস খুলতে পারেন না');
+  await admin.post(`/users/${userId('karim')}`, { name: 'করিম', role: 'agent', team_id: dhaka, sip_extension: '8801711000101', sip_password: 'karim-sip-pass' });
+  const kr = dbm.get().prepare('SELECT sip_password_enc FROM users WHERE username = ?').get('karim');
+  ok(kr.sip_password_enc.startsWith('v1:') && !kr.sip_password_enc.includes('karim-sip-pass'), 'এজেন্টের SIP পাসওয়ার্ড এনক্রিপ্ট করে রাখা');
+  r = await admin.get(`/users/${userId('karim')}`);
+  ok(!r.text.includes('karim-sip-pass') && r.text.includes('রাখা আছে'), 'SIP পাসওয়ার্ড পেজে দেখা যায় না');
+  const karim2 = client();
+  await karim2.login('karim', 'karim-pass-2');
+  r = await karim2.json('GET', '/api/softphone/config');
+  ok(r.data.ready && r.data.user === '8801711000101' && r.data.password === 'karim-sip-pass' && r.data.domain === 'sip.example.com', 'এজেন্ট নিজের SIP দিয়েই ফোন চালু করে');
+  r = await boss.json('GET', '/api/softphone/config');
+  ok(r.data.ready && r.data.user === '900' && r.data.line === 'mother', 'নিজের SIP না থাকলে মাদার প্যানেলে মাদার নাম্বার');
+  const nadiaC = client();
+  dbm.get().prepare("UPDATE users SET must_change_password = 0, password_hash = ? WHERE username = 'nadia'").run(auth.hashPassword('nadia-pass-9'));
+  await nadiaC.login('nadia', 'nadia-pass-9');
+  r = await nadiaC.json('GET', '/api/softphone/config');
+  ok(!r.data.ready && /SIP নাম্বার বা পাসওয়ার্ড/.test(r.data.reason) && !r.data.password, 'SIP না থাকলে এজেন্ট মাদার নাম্বার পায় না');
+  r = await karim2.json('POST', '/api/calls', { direction: 'out', number: '01711-222333' });
+  const cid = r.data.id;
+  ok(cid, 'কল শুরু হলে হিসাব খোলে');
+  await karim2.json('PATCH', `/api/calls/${cid}`, { event: 'answered' });
+  dbm.get().prepare('UPDATE call_log SET answered_at = ? WHERE id = ?').run(require('../src/time').minutesAgo(2), cid);
+  await karim2.json('PATCH', `/api/calls/${cid}`, { event: 'ended', status: 'failed' });
+  let cl = dbm.get().prepare('SELECT * FROM call_log WHERE id = ?').get(cid);
+  ok(cl.number === '01711222333' && cl.status === 'answered' && cl.duration >= 119, 'কথা হলে "কথা হয়েছে" আর সময় সার্ভার নিজে গোনে');
+  r = await nadiaC.json('PATCH', `/api/calls/${cid}`, { event: 'ended' });
+  ok(r.status === 404, 'অন্যের কলের হিসাব বদলানো যায় না');
+  const c2 = (await karim2.json('POST', '/api/calls', { direction: 'in', number: '01999000111' })).data.id;
+  await karim2.json('PATCH', `/api/calls/${c2}`, { event: 'ended', status: 'missed' });
+  ok(dbm.get().prepare('SELECT status, duration FROM call_log WHERE id = ?').get(c2).status === 'missed', 'না ধরা আসা কল মিসড হিসেবে জমা');
+  r = await karim2.get('/calls');
+  ok(r.text.includes('আমার কল') && r.text.includes('01711222333') && r.text.includes('data-call="01711222333"'), 'এজেন্ট নিজের কলের তালিকা আর "আবার কল" বোতাম দেখে');
+  r = await nadiaC.get('/calls');
+  ok(!r.text.includes('01711222333'), 'অন্য এজেন্টের কল দেখা যায় না');
+  r = await boss.get('/calls');
+  ok(r.text.includes('সব কল') && r.text.includes('01711222333') && r.text.includes('করিম'), 'মাদার প্যানেল সবার কল দেখে');
+  ok(r.text.includes('id="phone"') && r.text.includes('/static/softphone.js'), 'পেজে ফোন বসানো থাকে');
+  ok((await karim2.get('/static/vendor/jssip.min.js')).status === 200, 'ফোনের লাইব্রেরি নিজের সার্ভার থেকেই আসে');
+  await admin.post(`/users/${userId('nadia')}/permissions`, { 'p_calls.make': '0' });
+  r = await nadiaC.get('/');
+  ok(!r.text.includes('id="phone"'), 'কল দেওয়ার অনুমতি বন্ধ থাকলে ফোন দেখায় না');
+  ok((await nadiaC.json('POST', '/api/calls', { number: '1' })).status === 403, 'অনুমতি ছাড়া কলের API বন্ধ');
 
   console.log('সেশন রিস্টার্টেও থাকে');
   ok(dbm.get().prepare('SELECT COUNT(*) c FROM sessions').get().c > 0, 'সেশন ডেটাবেসে রাখা');

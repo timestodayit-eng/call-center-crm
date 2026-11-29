@@ -64,7 +64,31 @@ function init(dbPath) {
       data TEXT NOT NULL,
       expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    -- প্যানেলের ফোন থেকে হওয়া প্রতিটা কল
+    CREATE TABLE IF NOT EXISTS call_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      direction TEXT NOT NULL,
+      number TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'calling',
+      cause TEXT,
+      started_at TEXT NOT NULL,
+      answered_at TEXT,
+      ended_at TEXT,
+      duration INTEGER NOT NULL DEFAULT 0,
+      lead_id INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_call_log_user ON call_log(user_id, started_at);
+    CREATE INDEX IF NOT EXISTS idx_call_log_number ON call_log(number, started_at);
   `);
+  // পুরনো ডেটাবেসে নতুন কলাম যোগ
+  const cols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  if (!cols.has('sip_password_enc')) db.exec("ALTER TABLE users ADD COLUMN sip_password_enc TEXT NOT NULL DEFAULT ''");
+  if (!cols.has('sip_auth_id')) db.exec("ALTER TABLE users ADD COLUMN sip_auth_id TEXT NOT NULL DEFAULT ''");
   return db;
 }
 
@@ -79,4 +103,13 @@ function audit(user, action, details, ip) {
     .run(user ? user.id : null, user ? user.name : null, action, details ? String(details).slice(0, 1000) : null, ip || null, time.now());
 }
 
-module.exports = { init, get, open, audit };
+function setting(key, def = '') {
+  const row = get().prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : def;
+}
+
+function setSetting(key, value) {
+  get().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value ?? ''));
+}
+
+module.exports = { init, get, open, audit, setting, setSetting };
