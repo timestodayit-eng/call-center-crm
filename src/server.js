@@ -9,6 +9,7 @@ const time = require('./time');
 const { ROLES, ROLE, PERMISSIONS, DEFAULTS, roleLabel, rank } = require('./roles');
 const path = require('path');
 const secret = require('./secret');
+const leads = require('./leads');
 const { esc, bn, icon, stat, initials, layout, rolePill, pageHead, field, options, callButton } = require('./views');
 
 const AGENT_ROLES = ['team_leader', 'agent'];
@@ -90,14 +91,16 @@ function createApp() {
       n.push({ section: 'আমার কাজ' });
       n.push({ href: '/calls', label: 'আমার কল', icon: 'phone', on: active === 'calls' });
       n.push({ label: 'আমার মিসড কল', icon: 'phoneMissed', soon: true });
-      n.push({ label: 'কাস্টমার', icon: 'contact', soon: true });
-      n.push({ label: 'ফলো-আপ', icon: 'clock', soon: true });
+      if (can(req, 'leads.own') || can(req, 'leads.view_team')) {
+        n.push({ href: '/leads', label: can(req, 'leads.view_team') && u.team_id ? 'টিমের লিড' : 'আমার লিড', icon: 'contact', on: active === 'leads' });
+        n.push({ href: '/leads?fu=today', label: 'আজকের ফলো-আপ', icon: 'clock' });
+      }
       if (can(req, 'team.view') && u.team_id) n.push({ href: '/team', label: 'আমার টিম', icon: 'team', on: active === 'team' });
     } else {
       n.push({ section: 'কল সেন্টার' });
       if (can(req, 'calls.view_all') || can(req, 'calls.view_team') || can(req, 'calls.make')) n.push({ href: '/calls', label: 'কল', icon: 'phone', on: active === 'calls' });
       n.push({ label: 'মিসড কল', icon: 'phoneMissed', soon: true });
-      n.push({ label: 'কাস্টমার', icon: 'contact', soon: true });
+      if (can(req, 'leads.view_all') || can(req, 'leads.own')) n.push({ href: '/leads', label: 'লিড সেন্টার', icon: 'contact', on: active === 'leads' });
       n.push({ label: 'SMS', icon: 'message', soon: true });
       n.push({ label: 'রিপোর্ট', icon: 'bar', soon: true });
     }
@@ -260,13 +263,17 @@ ${field('নতুন পাসওয়ার্ড আবার', '<input type
     const hello = `<h1>স্বাগতম, ${esc(u.name)}</h1><p class="sub">${esc(u.roleLabel)} · ${esc(u.panelLabel)}${u.team_id ? ` · টিম: ${esc(teamName(u.team_id))}` : ''}</p>`;
     let body;
     if (u.panel === 'agent') {
-      const comingNote = `<div class="status-line">${icon('clock')}<div>কল আর মিসড কলের সংখ্যা পরের ধাপে (mConnex যুক্ত হলে) এখানে দেখা যাবে।</div></div>`;
+      const comingNote = `<div class="status-line">${icon('clock')}<div>হটলাইনের মিসড কল mConnex যুক্ত হলে এখানে দেখা যাবে।</div></div>`;
       let team = '';
       if (u.role === 'team_leader' && u.team_id && can(req, 'team.view')) {
         const members = (await teamMembers(u.team_id)).filter((m) => m.id !== u.id);
         team = `<div class="card flush"><div class="card-head"><h2>${icon('team')}আমার টিম (${bn(members.length)} জন)</h2><a class="link-more" href="/team">সব দেখুন ${icon('arrow')}</a></div>${userTable(members, req, { showTeam: false })}</div>`;
       }
-      body = `${hello}<div class="grid stats">${stat('phone', bn(0), 'আজ আমার কল')}${stat('phoneMissed', bn(0), 'আমাকে দেওয়া মিসড কল', 'amber')}${stat('check', bn(0), 'আজ কথা হয়েছে', 'green')}${stat('clock', bn(0), 'আজকের ফলো-আপ', 'blue')}</div>${comingNote}${team}`;
+      const dayStart = `${time.now().slice(0, 10)} 00:00:00`;
+      const mine = await db.one("SELECT COUNT(*) total, COUNT(*) FILTER (WHERE status = 'answered') answered FROM call_log WHERE user_id = ? AND started_at >= ?", u.id, dayStart);
+      const lc = can(req, 'leads.own') ? await leads.countsFor(u.id) : { open: 0, today: 0, overdue: 0 };
+      const late = lc.overdue ? `<div class="warn">${bn(lc.overdue)}টি ফলো-আপের সময় পেরিয়ে গেছে। <a href="/leads?fu=overdue">দেখুন</a></div>` : '';
+      body = `${hello}${late}<div class="grid stats">${stat('phone', bn(mine.total), 'আজ আমার কল')}${stat('check', bn(mine.answered), 'আজ কথা হয়েছে', 'green')}${stat('contact', bn(lc.open), 'আমার চালু লিড', 'violet')}${stat('clock', bn(lc.today), 'আজকের ফলো-আপ', 'blue')}</div>${comingNote}${team}`;
     } else {
       const count = async (sql, ...p) => (await db.one(sql, ...p)).c;
       const agents = await count("SELECT COUNT(*) c FROM users WHERE role IN ('agent','team_leader') AND active = 1");
@@ -848,7 +855,7 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
     const direction = req.body && req.body.direction === 'in' ? 'in' : 'out';
     const number = cleanNumber(req.body && req.body.number);
     if (!number) return res.status(400).json({ error: 'number' });
-    const newId = (await db.insert('INSERT INTO call_log (user_id, direction, number, started_at) VALUES (?, ?, ?, ?)', req.user.id, direction, number, time.now()));
+    const newId = await db.insert('INSERT INTO call_log (user_id, direction, number, started_at, lead_id) VALUES (?, ?, ?, ?, ?)', req.user.id, direction, number, time.now(), await leads.leadIdForNumber(number));
     res.json({ id: newId });
   });
 
@@ -864,6 +871,8 @@ ${mother}<button class="btn">${icon('check')}সেভ করুন</button></fo
       if (c.answered_at) st = 'answered';
       const dur = c.answered_at ? Math.max(0, Math.round((time.parse(now) - time.parse(c.answered_at)) / 1000)) : 0;
       await db.run('UPDATE call_log SET ended_at = ?, status = ?, cause = ?, duration = ? WHERE id = ?', now, st, String(req.body.cause || '').slice(0, 80) || null, dur, c.id);
+      // কথা হয়ে থাকলে লিডের "শেষ যোগাযোগ" আপডেট
+      if (c.lead_id && st === 'answered') await db.run('UPDATE leads SET last_contact_at = ? WHERE id = ?', now, c.lead_id);
     }
     res.json({ ok: true });
   });
@@ -966,6 +975,8 @@ ${people.length ? `<label><span>এজেন্ট</span><select name="who">${op
     const filter = `<form class="filters" method="get" action="/audit"><label><span>খুঁজুন</span><input type="search" name="q" value="${esc(q)}" placeholder="নাম বা কাজ"></label><button class="btn ghost">${icon('search')}খুঁজুন</button></form>`;
     render(req, res, 'অডিট লগ', `${pageHead('অডিট লগ', 'কে কখন কী করলেন')}${filter}<div class="card flush">${auditTable(rows)}${nav}</div>`, { active: 'audit' });
   });
+
+  leads.mount(app, { can, need, render, forbidden, flash, audit, teamName, CALL_LABEL, fmtDur });
 
   app.use((req, res) => render(req, res, 'পাওয়া যায়নি', `<div class="card"><h2>পেজটা পাওয়া যায়নি</h2><a class="btn ghost" href="/">${icon('back')}ড্যাশবোর্ডে ফিরুন</a></div>`, { status: 404 }));
 
