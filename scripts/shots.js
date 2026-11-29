@@ -53,6 +53,21 @@ for (const [i, [name, phone, status, temp, pass, pri, job, country, remark, fu]]
 await db.run("UPDATE leads SET assigned_to = (SELECT id FROM users WHERE username = 'karim') WHERE phone = '01711222333'");
 await db.run("INSERT INTO lead_events (lead_id, user_id, user_name, kind, text, created_at) SELECT id, assigned_to, 'করিম উদ্দিন', 'remark', last_remark, created_at FROM leads WHERE phone = '01711222333'");
 
+// ডেমো হটলাইনের কল আর মিসড কল
+const hot = [['01711222333', 'MISSED CALL', 0, 14, 12], ['01944123123', 'ANSWERED', 132, 150, 25], ['01819555010', 'MISSED CALL', 0, 9, 31], ['01622909011', 'MISSED CALL', 0, 6, 44], ['01755909090', 'ANSWERED', 310, 325, 58], ['01622909011', 'MISSED CALL', 0, 11, 61], ['01303777001', 'MISSED CALL', 0, 8, 75], ['01911000321', 'ANSWERED', 64, 80, 90]];
+for (const [i, [caller, status, ans, tot, ago]] of hot.entries())
+  await db.run('INSERT INTO mconnex_calls (linked_id, call_date, caller, called, status, answered_duration, total_duration, fetched_at) VALUES (?,?,?,?,?,?,?,?)', 'demo' + i, time.minutesAgo(ago), caller, '09600000000', status, ans, tot, time.now());
+const karimUid = (await db.one("SELECT id FROM users WHERE username = 'karim'")).id;
+await db.run("INSERT INTO missed_calls (caller, first_missed_at, last_missed_at, missed_count, status, assigned_to, assigned_at, created_at) VALUES ('01711222333', ?, ?, 1, 'assigned', ?, ?, ?)", time.minutesAgo(12), time.minutesAgo(12), karimUid, time.now(), time.now());
+await db.run("INSERT INTO missed_calls (caller, first_missed_at, last_missed_at, missed_count, status, assigned_to, assigned_at, created_at) VALUES ('01819555010', ?, ?, 1, 'assigned', ?, ?, ?)", time.minutesAgo(31), time.minutesAgo(31), karimUid, time.now(), time.now());
+await db.run("INSERT INTO missed_calls (caller, first_missed_at, last_missed_at, missed_count, status, created_at) VALUES ('01622909011', ?, ?, 2, 'open', ?)", time.minutesAgo(61), time.minutesAgo(44), time.now());
+await db.run("INSERT INTO missed_calls (caller, first_missed_at, last_missed_at, missed_count, status, created_at) VALUES ('01303777001', ?, ?, 1, 'open', ?)", time.minutesAgo(75), time.minutesAgo(75), time.now());
+await dbm.setSetting('mconnex_enabled', '1');
+await dbm.setSetting('mconnex_login', 'coastal');
+await dbm.setSetting('mconnex_password_enc', 'x');
+await dbm.setSetting('mconnex_last_poll_at', time.now());
+await dbm.setSetting('mconnex_last_status', 'ঠিক আছে — 8টি কল দেখা, নতুন 2টি, মিসড 1টি');
+
   const server = createApp().listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -78,6 +93,8 @@ await db.run("INSERT INTO lead_events (lead_id, user_id, user_name, kind, text, 
   await shoot('rakib', [['/', '6-team-leader-panel.png']]);
   await shoot('karim', [['/', '7-agent-panel.png']], { viewport: { width: 390, height: 844 } });
   await shoot('superadmin', [['/leads', '13-lead-centre.png', true], ['/leads/distribute', '16-lead-distribute.png']]);
+  await shoot('superadmin', [['/hotline', '17-hotline-calls.png', true], ['/missed', '18-missed-calls.png', true], ['/settings', '20-mconnex-settings.png', true]]);
+  await shoot('karim', [['/missed', '19-agent-missed.png']]);
   await shoot('karim', [['/leads/new', '14-new-lead.png', true], ['/leads/1', '15-lead-page.png', true]]);
   await browser.close();
   server.close();

@@ -386,6 +386,99 @@ async function main() {
   ok(r.text.includes('আমার চালু লিড') && r.text.includes('href="/leads"'), 'এজেন্টের ড্যাশবোর্ড আর মেনুতে লিড সেন্টার');
   ok((await boss.get('/leads?page=abc&who=xyz&status=zzz')).status === 200 && (await boss.get('/leads/abc')).location === '/leads', 'ভুল ফিল্টার বা আইডিতে এরর হয় না');
 
+  console.log('mConnex হটলাইন ও মিসড কল');
+  const http = require('http');
+  const hotline = require('../src/hotline');
+  const tm = require('../src/time');
+  const cdr = [
+    { linkedId: 'a1', date: tm.minutesAgo(30), caller: '8801711222333', called: '09600', status: 'MISSED CALL', answeredDuration: 0, totalDuration: 12 },
+    { linkedId: 'b1', date: tm.minutesAgo(25), caller: '01555000001', called: '09600', status: 'MISSED CALL', answeredDuration: 0, totalDuration: 9 },
+    { linkedId: 'c1', date: tm.minutesAgo(22), caller: '01555000002', called: '09600', status: 'MISSED CALL', answeredDuration: 0, totalDuration: 7 },
+    { linkedId: 'b2', date: tm.minutesAgo(20), caller: '+8801555000001', called: '09600', status: 'MISSED CALL', answeredDuration: 0, totalDuration: 5 },
+    { linkedId: 'd1', date: tm.minutesAgo(15), caller: '01555000003', called: '09600', status: 'ANSWERED', answeredDuration: 95, totalDuration: 110 },
+    { linkedId: 'c2', date: tm.minutesAgo(10), caller: '01555000002', called: '09600', status: 'ANSWERED', answeredDuration: 40, totalDuration: 55 },
+    { linkedId: 'e1', date: tm.minutesAgo(5), caller: '01555000004', called: '09600', status: 'MISSED CALL', answeredDuration: 0, totalDuration: 4 },
+  ];
+  let logins = 0;
+  const fake = http.createServer((q, s2) => {
+    let body = '';
+    q.on('data', (d) => (body += d));
+    q.on('end', () => {
+      const u = new URL(q.url, 'http://x');
+      s2.setHeader('content-type', 'application/json');
+      if (u.pathname === '/api/user/login') {
+        const b = JSON.parse(body || '{}');
+        if (b.loginName !== 'hot' || b.password !== 'hot-pass') {
+          s2.statusCode = 401;
+          return s2.end('{"success":false}');
+        }
+        logins++;
+        return s2.end(JSON.stringify({ success: true, token: 'tok1', user: { companyname: 'Coastal', hotline: '09600' } }));
+      }
+      if (q.headers.authorization !== 'Bearer tok1') {
+        s2.statusCode = 401;
+        return s2.end('{"success":false}');
+      }
+      const page = Number(u.searchParams.get('page'));
+      const limit = Number(u.searchParams.get('limit'));
+      s2.end(JSON.stringify({ success: true, cdr: cdr.slice((page - 1) * limit, page * limit), total: cdr.length }));
+    });
+  }).listen(0, '127.0.0.1');
+  await new Promise((d) => fake.once('listening', d));
+  const fakeUrl = `http://127.0.0.1:${fake.address().port}/api`;
+  ok((await admin.post('/settings/mconnex', { mconnex_login: 'x' })).status === 403, 'mConnex সেটিংস শুধু সুপার অ্যাডমিন বদলাতে পারেন');
+  r = await follow(boss, await boss.post('/settings/mconnex', { mconnex_enabled: '1', mconnex_login: 'hot', mconnex_password: 'hot-pass', mconnex_poll_minutes: '5', mconnex_lookback_minutes: '60', mconnex_base_url: 'http://evil.example/api' }));
+  ok(r.text.includes('https:// দিয়ে শুরু'), 'mConnex এর ঠিকানা যাচাই হয়');
+  r = await follow(boss, await boss.post('/settings/mconnex/test', { mconnex_enabled: '1', mconnex_login: 'hot', mconnex_password: 'hot-pass', mconnex_poll_minutes: '5', mconnex_lookback_minutes: '60', mconnex_base_url: fakeUrl }));
+  ok(r.text.includes('mConnex এ ঢোকা গেছে') && r.text.includes('Coastal') && !r.text.includes('hot-pass'), 'প্যানেল থেকেই mConnex এর লগইন দেওয়া আর পরীক্ষা করা যায়');
+  await dbm.refreshCache();
+  ok(dbm.setting('mconnex_password_enc') && !dbm.setting('mconnex_password_enc').includes('hot-pass') && !dbm.setting('mconnex_token_enc').includes('tok1') && hotline.enabled(), 'mConnex এর পাসওয়ার্ড আর টোকেন এনক্রিপ্ট করে রাখা');
+  let pr = await hotline.pollOnce();
+  ok(pr.seen === 7 && pr.added === 7 && pr.missed === 5 && logins === 1, 'mConnex থেকে কল এনে ডেটাবেসে জমা হয় (আগের লগইনের টোকেন দিয়েই)');
+  const mc = async (caller) => one("SELECT * FROM missed_calls WHERE caller = ? ORDER BY id DESC", caller);
+  ok((await one('SELECT caller FROM mconnex_calls WHERE linked_id = ?', 'a1')).caller === '01711222333' && (await one('SELECT COUNT(*) c FROM mconnex_calls')).c === 7, 'নাম্বার এক রূপে জমা হয়');
+  let m1 = await mc('01711222333');
+  ok(m1.status === 'assigned' && m1.assigned_to === nadiaId && m1.lead_id === leadId, 'লিড আছে এমন নাম্বারের মিসড কল লিডের এজেন্টের কাছেই যায়');
+  let m2 = await mc('01555000001');
+  ok(m2.status === 'open' && m2.missed_count === 2 && (await one("SELECT COUNT(*) c FROM missed_calls WHERE caller = '01555000001'")).c === 1, 'একই নাম্বারের কয়েকটা মিসড কল মিলে একটাই কাজ');
+  ok(!(await mc('01555000002')) && !(await mc('01555000003')) && (await mc('01555000004')).status === 'open', 'পরে হটলাইনে কথা হয়ে গেলে কাজ নিজে থেকে বন্ধ, কথা হওয়া কলে কাজ হয় না');
+  pr = await hotline.pollOnce();
+  ok(pr.added === 0 && (await one('SELECT COUNT(*) c FROM mconnex_calls')).c === 7 && (await one('SELECT COUNT(*) c FROM missed_calls')).c === 3, 'আবার আনলে একই কল দুইবার জমা হয় না');
+  r = await boss.get('/hotline');
+  ok(r.status === 200 && r.text.includes('01555000003') && r.text.includes('রহিম মিয়া') && (await karim2.get('/hotline')).status === 403, 'হটলাইনের সব কল মাদার প্যানেলে দেখা যায়, এজেন্ট দেখে না');
+  ok((await boss.get('/hotline?st=missed&q=000004')).text.includes('01555000004') && !(await boss.get('/hotline?st=answered')).text.includes('01555000004'), 'হটলাইনের কলে ফিল্টার কাজ করে');
+  r = await boss.get('/missed');
+  ok(r.text.includes('01555000001') && r.text.includes('০২ বার'.replace('০২', '২')) && !r.text.includes('01711222333'), 'কাউকে না দেওয়া মিসড কল মাদার প্যানেলে আলাদা ট্যাবে');
+  ok((await nadiaC.get('/missed')).text.includes('01711222333') && !(await karim2.get('/missed')).text.includes('01711'), 'এজেন্ট শুধু নিজের মিসড কল দেখে');
+  ok((await karim2.post(`/missed/${m2.id}/assign`, { user_id: String(karimId) })).status === 403, 'এজেন্ট মিসড কল ভাগ করতে পারে না');
+  await boss.post(`/missed/${m2.id}/assign`, { user_id: String(karimId) });
+  r = await karim2.get('/missed');
+  ok(r.text.includes('01555') && !r.text.includes('01555000001'), 'দেওয়া মিসড কল এজেন্টের তালিকায় আসে (অনুমতি না থাকলে নাম্বার ঢাকা)');
+  await karim2.post('/leads', { name: 'মিসড কলের কাস্টমার', phone: '', from_missed: String(m2.id), status: 'new' });
+  ok((await one("SELECT assigned_to FROM leads WHERE phone = '01555000001'")).assigned_to === karimId && !(await karim2.get('/missed')).text.includes('01555000001'), 'নাম্বার না দেখেও এজেন্ট নিজের মিসড কল থেকে লিড বানাতে পারে');
+  ok((await karim2.post(`/missed/${m1.id}/done`, { outcome: 'talked' })).status === 403, 'অন্যের মিসড কল শেষ করা যায় না');
+  await karim2.post(`/missed/${m2.id}/done`, { outcome: 'no_answer' });
+  m2 = await mc('01555000001');
+  ok(m2.status === 'done' && m2.outcome === 'ধরেনি' && m2.done_by === karimId, 'এজেন্ট ফলাফল দিয়ে মিসড কল শেষ করতে পারে');
+  await boss.post('/missed/distribute', { user_ids: [karimId, nadiaId] });
+  ok((await mc('01555000004')).status === 'assigned' && (await one("SELECT COUNT(*) c FROM missed_calls WHERE status = 'open'")).c === 0, 'না দেওয়া মিসড কল এক ক্লিকে এজেন্টদের মধ্যে ভাগ হয়');
+  const back = (await boss.json('POST', '/api/calls', { direction: 'out', number: '01711222333' })).data.id;
+  await boss.json('PATCH', `/api/calls/${back}`, { event: 'answered' });
+  await boss.json('PATCH', `/api/calls/${back}`, { event: 'ended' });
+  ok((await mc('01711222333')).status === 'done', 'প্যানেলের ফোন থেকে ফিরতি কলে কথা হলে মিসড কল নিজে থেকে শেষ');
+  ok((await nadiaC.get('/')).text.includes('আমাকে দেওয়া মিসড কল'), 'এজেন্টের ড্যাশবোর্ডে মিসড কলের সংখ্যা');
+  cdr.push({ linkedId: 'f1', date: tm.now(), caller: '01555000001', called: '09600', status: 'MISSED CALL', answeredDuration: 0, totalDuration: 3 });
+  pr = await hotline.pollOnce();
+  ok(pr.added === 1 && (await mc('01555000001')).status === 'assigned' && (await mc('01555000001')).assigned_to === karimId, 'শেষ হওয়ার পরে আবার মিসড কল এলে নতুন কাজ হয়, লিডের এজেন্টের নামে');
+  cdr.push({ linkedId: 'g1', date: tm.fmt(Date.now() + 60000), caller: '01555000001', called: '09600', status: 'ANSWERED', answeredDuration: 30, totalDuration: 40 });
+  await hotline.pollOnce();
+  ok((await mc('01555000001')).status === 'answered', 'পরে কাস্টমার নিজে কল করে কথা বললে চালু কাজ নিজে থেকে বন্ধ হয়');
+  await boss.post('/settings/mconnex', { mconnex_enabled: '1', mconnex_login: 'hot', mconnex_password: 'wrong', mconnex_base_url: fakeUrl });
+  pr = await hotline.pollOnce();
+  await dbm.refreshCache();
+  ok(pr.error && dbm.setting('mconnex_last_status').includes('লগইন ব্যর্থ') && (await boss.get('/hotline')).text.includes('লগইন ব্যর্থ'), 'mConnex এ ঢুকতে না পারলে কারণটা প্যানেলে দেখায়');
+  fake.close();
+
   console.log('PostgreSQL');
   ok((await boss.get('/users/abc')).status !== 500 && (await boss.get('/users/99999999999999999999')).status !== 500 && (await boss.get('/teams/1e30')).status !== 500, 'ভুল বা অনেক বড় আইডি দিলে এরর পেজ আসে না');
   r = await boss.get('/users?q=' + encodeURIComponent('KARIM'));
