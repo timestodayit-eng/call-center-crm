@@ -1,115 +1,219 @@
-// সেন্ট্রাল CRM ডেটাবেস (data/crm.db)।
-// mConnex থেকে আসা কাঁচা কলের ডাটা পরের ধাপে আলাদা ফাইলে (data/mconnex.db) থাকবে।
-const fs = require('fs');
-const path = require('path');
-const Database = require('better-sqlite3');
+// সেন্ট্রাল CRM ডেটাবেস — PostgreSQL।
+// ১০-২০ লাখ নাম্বার, অনেক এজেন্ট একসাথে আর ভারী ফিল্টারের জন্য SQLite এর বদলে PostgreSQL নেওয়া হয়েছে।
+// সংযোগের ঠিকানা .env এর DATABASE_URL এ থাকে (যেমন postgres://crm:পাসওয়ার্ড@127.0.0.1:5432/crm)।
+const { Pool, types } = require('pg');
 const time = require('./time');
 
-let db;
+// COUNT/SUM আর BIGINT আইডি সংখ্যা হিসেবেই আসুক (ডিফল্টে স্ট্রিং আসে)
+types.setTypeParser(20, Number);
+types.setTypeParser(1700, Number);
 
-function open(file) {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-  const d = new Database(file);
-  d.pragma('journal_mode = WAL');
-  d.pragma('foreign_keys = ON');
-  d.pragma('busy_timeout = 5000');
-  return d;
+let pool;
+let api;
+const cache = { settings: new Map(), rolePerms: new Map(), teams: [] };
+
+// "?" কে PostgreSQL এর $1, $2... এ বদলানো
+const pg = (sql) => {
+  let n = 0;
+  return sql.replace(/\?/g, () => `$${++n}`);
+};
+// ভুল আইডি (NaN, খুব বড় সংখ্যা) বা নাল বাইট যেন ডেটাবেসে এরর না তোলে — কিছু না মেলাই ঠিক আচরণ
+const clean = (v) => {
+  if (typeof v === 'number') return Number.isSafeInteger(v) ? v : null;
+  if (typeof v === 'string') return v.includes('\0') ? v.replace(/\0/g, '') : v;
+  if (v === undefined) return null;
+  return v;
+};
+
+function wrap(client) {
+  const q = (sql, params) => client.query(pg(sql), params.map(clean));
+  return {
+    one: async (sql, ...p) => (await q(sql, p)).rows[0],
+    all: async (sql, ...p) => (await q(sql, p)).rows,
+    run: async (sql, ...p) => ({ changes: (await q(sql, p)).rowCount }),
+    // INSERT করে নতুন সারির id ফেরত দেয়
+    insert: async (sql, ...p) => (await q(`${sql} RETURNING id`, p)).rows[0].id,
+  };
 }
 
-function init(dbPath) {
-  db = open(dbPath || process.env.DB_PATH || './data/crm.db');
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS teams (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-      leader_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-      name TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL,
-      team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL,
-      phone TEXT NOT NULL DEFAULT '',
-      sip_extension TEXT NOT NULL DEFAULT '',
-      active INTEGER NOT NULL DEFAULT 1,
-      must_change_password INTEGER NOT NULL DEFAULT 1,
-      perms_json TEXT NOT NULL DEFAULT '{}',
-      session_version INTEGER NOT NULL DEFAULT 1,
-      created_by INTEGER,
-      created_at TEXT NOT NULL,
-      last_login_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_users_team ON users(team_id);
-    CREATE TABLE IF NOT EXISTS role_permissions (
-      role TEXT NOT NULL,
-      perm TEXT NOT NULL,
-      allowed INTEGER NOT NULL,
-      PRIMARY KEY (role, perm)
-    );
-    CREATE TABLE IF NOT EXISTS audit_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER,
-      user_name TEXT,
-      action TEXT NOT NULL,
-      details TEXT,
-      ip TEXT,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(created_at);
-    CREATE TABLE IF NOT EXISTS sessions (
-      sid TEXT PRIMARY KEY,
-      data TEXT NOT NULL,
-      expires INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-    -- প্যানেলের ফোন থেকে হওয়া প্রতিটা কল
-    CREATE TABLE IF NOT EXISTS call_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      direction TEXT NOT NULL,
-      number TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'calling',
-      cause TEXT,
-      started_at TEXT NOT NULL,
-      answered_at TEXT,
-      ended_at TEXT,
-      duration INTEGER NOT NULL DEFAULT 0,
-      lead_id INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_call_log_user ON call_log(user_id, started_at);
-    CREATE INDEX IF NOT EXISTS idx_call_log_number ON call_log(number, started_at);
-  `);
-  // পুরনো ডেটাবেসে নতুন কলাম যোগ
-  const cols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
-  if (!cols.has('sip_password_enc')) db.exec("ALTER TABLE users ADD COLUMN sip_password_enc TEXT NOT NULL DEFAULT ''");
-  if (!cols.has('sip_auth_id')) db.exec("ALTER TABLE users ADD COLUMN sip_auth_id TEXT NOT NULL DEFAULT ''");
-  return db;
+// একসাথে কয়েকটা বদল: সব হবে নয়তো কোনোটাই না
+async function tx(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(wrap(client));
+    await client.query('COMMIT');
+    return out;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// ডেটাবেসের গঠন ধাপে ধাপে বদলায়। নতুন বদল সবসময় তালিকার শেষে যোগ হবে, পুরনোগুলো কখনো বদলাবে না।
+const MIGRATIONS = [
+  `
+  CREATE TABLE teams (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL,
+    leader_id BIGINT,
+    created_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX idx_teams_name ON teams (lower(name));
+  CREATE TABLE users (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    username TEXT NOT NULL,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL,
+    team_id BIGINT REFERENCES teams(id) ON DELETE SET NULL,
+    phone TEXT NOT NULL DEFAULT '',
+    sip_extension TEXT NOT NULL DEFAULT '',
+    sip_password_enc TEXT NOT NULL DEFAULT '',
+    sip_auth_id TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1,
+    must_change_password INTEGER NOT NULL DEFAULT 1,
+    perms_json TEXT NOT NULL DEFAULT '{}',
+    session_version INTEGER NOT NULL DEFAULT 1,
+    created_by BIGINT,
+    created_at TEXT NOT NULL,
+    last_login_at TEXT
+  );
+  CREATE UNIQUE INDEX idx_users_username ON users (lower(username));
+  CREATE INDEX idx_users_team ON users (team_id);
+  CREATE INDEX idx_users_sip ON users (sip_extension) WHERE sip_extension <> '';
+  ALTER TABLE teams ADD CONSTRAINT teams_leader_fk FOREIGN KEY (leader_id) REFERENCES users(id) ON DELETE SET NULL;
+  CREATE TABLE role_permissions (
+    role TEXT NOT NULL,
+    perm TEXT NOT NULL,
+    allowed INTEGER NOT NULL,
+    PRIMARY KEY (role, perm)
+  );
+  CREATE TABLE audit_log (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    user_id BIGINT,
+    user_name TEXT,
+    action TEXT NOT NULL,
+    details TEXT,
+    ip TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX idx_audit_time ON audit_log (created_at);
+  CREATE TABLE sessions (
+    sid TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    expires BIGINT NOT NULL
+  );
+  CREATE INDEX idx_sessions_expires ON sessions (expires);
+  CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  -- প্যানেলের ফোন থেকে হওয়া প্রতিটা কল
+  CREATE TABLE call_log (
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    direction TEXT NOT NULL,
+    number TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'calling',
+    cause TEXT,
+    started_at TEXT NOT NULL,
+    answered_at TEXT,
+    ended_at TEXT,
+    duration INTEGER NOT NULL DEFAULT 0,
+    lead_id BIGINT
+  );
+  CREATE INDEX idx_call_log_user ON call_log (user_id, started_at);
+  CREATE INDEX idx_call_log_number ON call_log (number, started_at);
+  CREATE INDEX idx_call_log_time ON call_log (started_at);
+  `,
+];
+
+async function migrate() {
+  const client = await pool.connect();
+  try {
+    // একসাথে কয়েকটা প্রসেস চালু হলেও একজনই গঠন বদলাবে
+    await client.query('SELECT pg_advisory_lock(727001)');
+    await client.query('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
+    const row = (await client.query('SELECT version FROM schema_version')).rows[0];
+    let version = row ? row.version : 0;
+    if (!row) await client.query('INSERT INTO schema_version (version) VALUES (0)');
+    for (; version < MIGRATIONS.length; version++) {
+      await client.query('BEGIN');
+      try {
+        await client.query(MIGRATIONS[version]);
+        await client.query('UPDATE schema_version SET version = $1', [version + 1]);
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      }
+    }
+  } finally {
+    await client.query('SELECT pg_advisory_unlock(727001)').catch(() => {});
+    client.release();
+  }
+}
+
+async function init(url) {
+  const connectionString = url || process.env.DATABASE_URL;
+  if (!connectionString) throw new Error('DATABASE_URL দেওয়া নেই — .env ফাইলে PostgreSQL এর ঠিকানা দিন');
+  pool = new Pool({ connectionString, max: Number(process.env.DB_POOL) || 10, idleTimeoutMillis: 30000 });
+  pool.on('error', (e) => console.error('ডেটাবেস সংযোগে সমস্যা:', e.message));
+  api = { ...wrap({ query: (...a) => pool.query(...a) }), tx };
+  await migrate();
+  await refreshCache();
+  return api;
 }
 
 function get() {
-  if (!db) throw new Error('DB not initialised');
-  return db;
+  if (!api) throw new Error('DB not initialised');
+  return api;
 }
 
-function audit(user, action, details, ip) {
-  get()
-    .prepare('INSERT INTO audit_log (user_id, user_name, action, details, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(user ? user.id : null, user ? user.name : null, action, details ? String(details).slice(0, 1000) : null, ip || null, time.now());
+async function close() {
+  if (pool) await pool.end();
+  pool = null;
+  api = null;
 }
 
-function setting(key, def = '') {
-  const row = get().prepare('SELECT value FROM settings WHERE key = ?').get(key);
-  return row ? row.value : def;
+// ছোট তিনটা টেবিল (সেটিংস, রোলের অনুমতি, টিম) প্রতি রিকোয়েস্টে একবার পড়ে মেমরিতে রাখা হয়,
+// যাতে পেজ বানানোর সময় বারবার ডেটাবেসে যেতে না হয়।
+async function refreshCache() {
+  const [s, r, t] = await Promise.all([
+    api.all('SELECT key, value FROM settings'),
+    api.all('SELECT role, perm, allowed FROM role_permissions'),
+    api.all('SELECT * FROM teams ORDER BY name'),
+  ]);
+  cache.settings = new Map(s.map((x) => [x.key, x.value]));
+  cache.rolePerms = new Map(r.map((x) => [`${x.role}|${x.perm}`, !!x.allowed]));
+  cache.teams = t;
 }
 
-function setSetting(key, value) {
-  get().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value ?? ''));
+async function audit(user, action, details, ip) {
+  await get().run(
+    'INSERT INTO audit_log (user_id, user_name, action, details, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    user ? user.id : null,
+    user ? user.name : null,
+    action,
+    details ? String(details).slice(0, 1000) : null,
+    ip || null,
+    time.now()
+  );
 }
 
-module.exports = { init, get, open, audit, setting, setSetting };
+const setting = (key, def = '') => (cache.settings.has(key) ? cache.settings.get(key) : def);
+
+async function setSetting(key, value) {
+  const v = String(value ?? '');
+  await get().run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, v);
+  cache.settings.set(key, v);
+}
+
+// রোলের ডিফল্ট অনুমতি বদলানো থাকলে true/false, না থাকলে undefined
+const rolePerm = (role, perm) => cache.rolePerms.get(`${role}|${perm}`);
+const teams = () => cache.teams;
+
+module.exports = { init, get, close, tx, audit, setting, setSetting, refreshCache, rolePerm, teams };

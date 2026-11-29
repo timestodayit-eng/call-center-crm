@@ -33,8 +33,8 @@ function passwordProblem(pw) {
 // ---------- অনুমতি ----------
 function roleDefault(role, perm) {
   if (role === 'super_admin') return true;
-  const row = dbm.get().prepare('SELECT allowed FROM role_permissions WHERE role = ? AND perm = ?').get(role, perm);
-  if (row) return !!row.allowed;
+  const set = dbm.rolePerm(role, perm);
+  if (set !== undefined) return set;
   return (DEFAULTS[role] || []).includes(perm);
 }
 
@@ -77,53 +77,42 @@ function canGrant(actor, perm) {
   return PERM_KEYS.has(perm) && can(actor, perm);
 }
 
-function activeSuperAdmins() {
-  return dbm.get().prepare("SELECT COUNT(*) c FROM users WHERE role = 'super_admin' AND active = 1").get().c;
+async function activeSuperAdmins() {
+  return (await dbm.get().one("SELECT COUNT(*) c FROM users WHERE role = 'super_admin' AND active = 1")).c;
 }
 
 // ---------- সেশন ডেটাবেসে রাখা (সার্ভার রিস্টার্টে কেউ লগআউট হবে না) ----------
-class SqliteStore extends session.Store {
+class DbStore extends session.Store {
   constructor() {
     super();
     this.timer = setInterval(() => {
-      try {
-        dbm.get().prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
-      } catch {
+      dbm.get().run('DELETE FROM sessions WHERE expires < ?', Date.now()).catch(() => {
         /* ডেটাবেস বন্ধ থাকলে পরে আবার */
-      }
+      });
     }, 15 * 60 * 1000);
     this.timer.unref();
   }
 
   get(sid, cb) {
-    try {
-      const row = dbm.get().prepare('SELECT data, expires FROM sessions WHERE sid = ?').get(sid);
-      if (!row || row.expires < Date.now()) return cb(null, null);
-      cb(null, JSON.parse(row.data));
-    } catch (e) {
-      cb(e);
-    }
+    dbm
+      .get()
+      .one('SELECT data, expires FROM sessions WHERE sid = ?', sid)
+      .then((row) => cb(null, !row || row.expires < Date.now() ? null : JSON.parse(row.data)), cb);
   }
 
-  set(sid, sess, cb) {
-    try {
-      const exp = sess.cookie && sess.cookie.expires ? new Date(sess.cookie.expires).getTime() : Date.now() + 12 * 3600 * 1000;
-      dbm.get()
-        .prepare('INSERT INTO sessions (sid, data, expires) VALUES (?, ?, ?) ON CONFLICT(sid) DO UPDATE SET data = excluded.data, expires = excluded.expires')
-        .run(sid, JSON.stringify(sess), exp);
-      cb && cb(null);
-    } catch (e) {
-      cb && cb(e);
-    }
+  set(sid, sess, cb = () => {}) {
+    const exp = sess.cookie && sess.cookie.expires ? new Date(sess.cookie.expires).getTime() : Date.now() + 12 * 3600 * 1000;
+    dbm
+      .get()
+      .run('INSERT INTO sessions (sid, data, expires) VALUES (?, ?, ?) ON CONFLICT (sid) DO UPDATE SET data = excluded.data, expires = excluded.expires', sid, JSON.stringify(sess), exp)
+      .then(() => cb(null), cb);
   }
 
-  destroy(sid, cb) {
-    try {
-      dbm.get().prepare('DELETE FROM sessions WHERE sid = ?').run(sid);
-      cb && cb(null);
-    } catch (e) {
-      cb && cb(e);
-    }
+  destroy(sid, cb = () => {}) {
+    dbm
+      .get()
+      .run('DELETE FROM sessions WHERE sid = ?', sid)
+      .then(() => cb(null), cb);
   }
 
   touch(sid, sess, cb) {
@@ -132,20 +121,16 @@ class SqliteStore extends session.Store {
 }
 
 // প্রথমবার চালু হলে .env থেকে সুপার অ্যাডমিন বানানো (কোনো ইউজার না থাকলেই শুধু)
-function bootstrap() {
+async function bootstrap() {
   const d = dbm.get();
-  if (d.prepare('SELECT COUNT(*) c FROM users').get().c > 0) return null;
+  if ((await d.one('SELECT COUNT(*) c FROM users')).c > 0) return null;
   const username = String(process.env.INITIAL_ADMIN_USER || '').trim();
   const password = String(process.env.INITIAL_ADMIN_PASSWORD || '');
   if (!username || !password) return null;
-  const info = d
-    .prepare(
-      `INSERT INTO users (username, name, password_hash, role, must_change_password, created_at)
-       VALUES (?, ?, ?, 'super_admin', 1, ?)`
-    )
-    .run(username, 'সুপার অ্যাডমিন', hashPassword(password), time.now());
-  dbm.audit(null, 'প্রথম সুপার অ্যাডমিন তৈরি', username);
-  return info.lastInsertRowid;
+  const id = (await d.insert(`INSERT INTO users (username, name, password_hash, role, must_change_password, created_at)
+       VALUES (?, ?, ?, 'super_admin', 1, ?)`, username, 'সুপার অ্যাডমিন', hashPassword(password), time.now()));
+  await dbm.audit(null, 'প্রথম সুপার অ্যাডমিন তৈরি', username);
+  return id;
 }
 
 module.exports = {
@@ -161,6 +146,6 @@ module.exports = {
   canManageUser,
   canGrant,
   activeSuperAdmins,
-  SqliteStore,
+  DbStore,
   bootstrap,
 };

@@ -38,17 +38,28 @@
 
 ## ডাটা কোথায় থাকে
 
-- `data/crm.db` — সেন্ট্রাল CRM ডেটাবেস (ইউজার, টিম, অনুমতি, অডিট লগ; পরে কাস্টমার, কল, নোট, SMS)।
-- `data/mconnex.db` — ধাপ ২ থেকে mConnex এর কাঁচা কল ডাটা আলাদা ফাইলে, কেউ বদলাতে পারবে না।
-- প্রতিটা এজেন্ট শুধু নিজের ডাটা দেখে — এটা অনুমতি দিয়ে আলাদা করা, ৩০টা আলাদা ফাইলে না।
+- **PostgreSQL** ডেটাবেসে সব ডাটা থাকে (ইউজার, টিম, অনুমতি, অডিট লগ, কল; পরে কাস্টমার, লিড, নোট, SMS)। ১০-২০ লাখ নাম্বার, ১০০+ ইউজার আর ভারী ফিল্টারের কথা ভেবে SQLite এর বদলে PostgreSQL নেওয়া হয়েছে। ঠিকানা `.env` এর `DATABASE_URL` এ।
+- ডেটাবেসের টেবিল প্যানেল চালু হওয়ার সময় নিজে থেকেই তৈরি ও আপডেট হয় (`src/db.js` এর `MIGRATIONS`)।
+- ধাপ ২ থেকে mConnex এর কাঁচা কল ডাটা আলাদা টেবিলে থাকবে, কেউ বদলাতে পারবে না।
+- `data/secret.key` — SIP পাসওয়ার্ড এনক্রিপ্ট করার চাবি। ডেটাবেসের সাথে এটাও ব্যাকআপে রাখুন।
+- প্রতিটা এজেন্ট শুধু নিজের ডাটা দেখে — এটা অনুমতি দিয়ে আলাদা করা, প্রত্যেকের জন্য আলাদা ডেটাবেসে না।
 
 ## চালানো
 
-Node.js 22 বা তার বেশি লাগবে।
+Node.js 22 বা তার বেশি আর PostgreSQL 14 বা তার বেশি লাগবে।
+
+একবার ডেটাবেস আর তার ইউজার বানিয়ে নিন (পাসওয়ার্ড নিজের মতো দিন):
+
+```bash
+sudo -u postgres psql -c "CREATE USER crm WITH PASSWORD 'change-this-db-password'"
+sudo -u postgres psql -c "CREATE DATABASE crm OWNER crm"
+```
+
+তারপর:
 
 ```bash
 npm install
-cp .env.example .env   # INITIAL_ADMIN_USER আর INITIAL_ADMIN_PASSWORD বদলে নিন
+cp .env.example .env   # DATABASE_URL, INITIAL_ADMIN_USER আর INITIAL_ADMIN_PASSWORD বদলে নিন
 npm start              # http://127.0.0.1:3200
 ```
 
@@ -59,6 +70,7 @@ npm start              # http://127.0.0.1:3200
 ## টেস্ট
 
 ```bash
+# চালু PostgreSQL লাগে; টেস্ট নিজের সাময়িক ডেটাবেস বানিয়ে শেষে মুছে দেয়। ঠিকানা আলাদা হলে TEST_DATABASE_URL দিন
 npm test             # লগইন, রোল, অনুমতি, টিম, SIP সেটিংস, কলের হিসাব
 npm run test:phone   # দুই ব্রাউজারে নকল SIP সার্ভার দিয়ে আসল কল (Playwright লাগে)
 ```

@@ -14,7 +14,7 @@ try {
 }
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-phone-'));
-process.env.DB_PATH = path.join(tmp, 'crm.db');
+process.env.DATA_DIR = tmp;
 
 const dbm = require('../src/db');
 const auth = require('../src/auth');
@@ -22,6 +22,7 @@ const secret = require('../src/secret');
 const time = require('../src/time');
 const { createApp } = require('../src/server');
 const { startFakeSip } = require('./fake-sip');
+const { tempDb } = require('./pg');
 
 let pass = 0;
 const ok = (cond, msg) => {
@@ -32,21 +33,20 @@ const ok = (cond, msg) => {
 
 async function main() {
   const sip = await startFakeSip();
-  dbm.init();
+  const tdb = await tempDb();
+  await dbm.init(tdb.url);
   const db = dbm.get();
-  const add = (username, name, role, sipUser, sipPass) =>
-    db
-      .prepare('INSERT INTO users (username, name, password_hash, role, sip_extension, sip_password_enc, must_change_password, created_at) VALUES (?,?,?,?,?,?,0,?)')
-      .run(username, name, auth.hashPassword('pass-1234'), role, sipUser || '', sipPass ? secret.encrypt(sipPass) : '', time.now()).lastInsertRowid;
-  add('boss', 'বস', 'super_admin');
-  add('a1', 'এজেন্ট এক', 'agent', '101', 'p101');
-  add('a2', 'এজেন্ট দুই', 'agent', '102', 'p102');
-  add('a3', 'এজেন্ট তিন', 'agent', '103', 'wrong');
-  add('a4', 'এজেন্ট চার', 'agent');
-  dbm.setSetting('sip_wss_url', sip.url);
-  dbm.setSetting('sip_domain', 'test.local');
-  dbm.setSetting('mother_sip_user', '900');
-  dbm.setSetting('mother_sip_password_enc', secret.encrypt('p900'));
+  const add = async (username, name, role, sipUser, sipPass) =>
+    (await db.run('INSERT INTO users (username, name, password_hash, role, sip_extension, sip_password_enc, must_change_password, created_at) VALUES (?,?,?,?,?,?,0,?)', username, name, auth.hashPassword('pass-1234'), role, sipUser || '', sipPass ? secret.encrypt(sipPass) : '', time.now()));
+  await add('boss', 'বস', 'super_admin');
+  await add('a1', 'এজেন্ট এক', 'agent', '101', 'p101');
+  await add('a2', 'এজেন্ট দুই', 'agent', '102', 'p102');
+  await add('a3', 'এজেন্ট তিন', 'agent', '103', 'wrong');
+  await add('a4', 'এজেন্ট চার', 'agent');
+  await dbm.setSetting('sip_wss_url', sip.url);
+  await dbm.setSetting('sip_domain', 'test.local');
+  await dbm.setSetting('mother_sip_user', '900');
+  await dbm.setSetting('mother_sip_password_enc', secret.encrypt('p900'));
   sip.authFail.add('103');
 
   const server = createApp().listen(0, '127.0.0.1');
@@ -128,7 +128,7 @@ async function main() {
   await p2.waitForFunction(() => !window.CRMPhone.busy(), null, { timeout: 10000 });
   ok(true, 'একজন কাটলে দুই দিকেই কল শেষ');
   await p1.waitForTimeout(1800);
-  const calls = db.prepare('SELECT c.*, u.username FROM call_log c JOIN users u ON u.id = c.user_id ORDER BY c.id').all();
+  const calls = (await db.all('SELECT c.*, u.username FROM call_log c JOIN users u ON u.id = c.user_id ORDER BY c.id'));
   const out1 = calls.find((c) => c.username === 'a1');
   const in2 = calls.find((c) => c.username === 'a2');
   ok(out1 && out1.direction === 'out' && out1.number === '102' && out1.status === 'answered' && out1.duration >= 2, 'এজেন্ট একের যাওয়া কল "কথা হয়েছে" আর সময়সহ জমা');
@@ -149,7 +149,7 @@ async function main() {
   await p2.click('.ph-hangup');
   await p1.waitForFunction(() => !window.CRMPhone.busy(), null, { timeout: 10000 });
   await p1.waitForTimeout(1800);
-  const last2 = db.prepare("SELECT c.status FROM call_log c JOIN users u ON u.id = c.user_id WHERE u.username = 'a2' ORDER BY c.id DESC").get();
+  const last2 = (await db.one("SELECT c.status FROM call_log c JOIN users u ON u.id = c.user_id WHERE u.username = 'a2' ORDER BY c.id DESC"));
   ok(last2.status === 'rejected', 'কল না ধরে কেটে দিলে "কেটে দিয়েছে" জমা');
   await p1.goto(`${base}/calls`);
   await p1.waitForSelector('.call-btn');
@@ -166,6 +166,8 @@ async function main() {
   await browser.close();
   server.close();
   await sip.close();
+  await dbm.close();
+  await tdb.drop();
   console.log(`\nফোনের সব ${pass}টি টেস্ট পাস ✔`);
   process.exit(0);
 }
